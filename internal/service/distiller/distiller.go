@@ -18,7 +18,7 @@
 // What a document is, and what may be stored in one, is internal/l1's. What
 // this package owns is the prompts, the schema an answer has to satisfy, the
 // outcome questions, and bounded stage execution.
-// Health probes are served on :8082 by default.
+// Health probes are served on :8082 by default; readiness reports local role status.
 package distiller
 
 import (
@@ -31,6 +31,7 @@ import (
 
 	"github.com/kpenfound/hearsay/internal/config"
 	"github.com/kpenfound/hearsay/internal/control"
+	"github.com/kpenfound/hearsay/internal/db"
 	"github.com/kpenfound/hearsay/internal/inbox"
 	"github.com/kpenfound/hearsay/internal/llm"
 	"github.com/kpenfound/hearsay/internal/queue"
@@ -58,6 +59,8 @@ func JobKind() queue.Kind { return queue.Kind{Name: JobKindName} }
 
 // Deps are what the process builds and hands to [Run].
 type Deps struct {
+	// Readiness receives local stage and dependency reports. Nil creates one for this run.
+	Readiness *service.Readiness
 	// Control is the authenticated private durable boundary; only connectors opens storage.
 	Control inbox.Backend
 	// Listener is an optional pre-bound probe listener, useful in tests.
@@ -72,8 +75,7 @@ type Deps struct {
 	// says there is nothing to distil, and waits to be stopped.
 	LLM llm.Registry
 	// Judgments is Jev, which decides every document's outcome. It is
-	// required whenever LLM is set. Readiness reports it without depending on
-	// it.
+	// required whenever LLM is set. Readiness reports its last-known health.
 	Judgments llm.Judgments
 	// Pump tunes the feed reader. The zero value is the defaults.
 	Pump PumpOptions
@@ -97,6 +99,13 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 	if deps.Pool == nil {
 		return errors.New("the distiller needs a database: pass --database-url or set HEARSAY_DATABASE_URL")
 	}
+	local, stopReadiness, err := service.InitializeReadiness(ctx, deps.Pool, deps.Control, cfg.Control, deps.Readiness)
+	if err != nil {
+		return err
+	}
+	defer stopReadiness()
+	ctx = service.WithReadiness(db.WithWake(ctx, db.Distillation), local)
+
 	addr := deps.Listen
 	if addr == "" {
 		addr = DefaultListen
@@ -105,15 +114,16 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 		return service.RunProbes(ctx, Name, addr, deps.Listener, deps.Pool, deps.Judgments)
 	}
 	if deps.LLM == nil {
+		local.ModelUnavailable()
 		log := telemetry.Logger(ctx)
 		log.WarnContext(ctx, "no model tiers: nothing is distilled, pass --config")
 		return service.RunAll(ctx, map[string]service.RunFunc{
 			"probes": probes,
 			"stages": func(ctx context.Context) error {
 				return control.RunParticipant(ctx, deps.Control, Name, []control.Stage{control.Distill, control.Housekeeping},
-					func(context.Context, control.Assignment) (control.StageResult, error) {
+					local.ObserveStage(func(context.Context, control.Assignment) (control.StageResult, error) {
 						return control.StageResult{Code: "model_unavailable"}, nil
-					})
+					}))
 			},
 		})
 	}
@@ -146,7 +156,7 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 		"probes": probes,
 		"stages": func(ctx context.Context) error {
 			return control.RunParticipant(ctx, deps.Control, Name, []control.Stage{control.Distill, control.Housekeeping},
-				func(ctx context.Context, a control.Assignment) (control.StageResult, error) {
+				local.ObserveStage(func(ctx context.Context, a control.Assignment) (control.StageResult, error) {
 					if a.Stage == control.Housekeeping {
 						jobs, err := worker.Maintain(ctx)
 						return stageResult(Progress{}, jobs), err
@@ -166,7 +176,7 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 					}
 					jobs, err := worker.Drain(ctx)
 					return stageResult(progress, jobs), err
-				})
+				}))
 		},
 	})
 }

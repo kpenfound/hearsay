@@ -16,25 +16,21 @@ import (
 	"github.com/kpenfound/hearsay/internal/telemetry"
 )
 
-// RegisterProbes adds the common liveness and database/schema readiness paths.
+// RegisterProbes adds local liveness and readiness paths for an initialized caller.
 func RegisterProbes(mux *http.ServeMux, pool *pgxpool.Pool, judgments ...llm.Judgments) {
+	local := NewReadiness()
+	local.Initialized()
+	RegisterLocalProbes(mux, pool, local, judgments...)
+}
+
+// RegisterLocalProbes reports only local initialization and last-known role status.
+func RegisterLocalProbes(mux *http.ServeMux, pool *pgxpool.Pool, local *Readiness, judgments ...llm.Judgments) {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		fmt.Fprintln(w, "ok")
 	})
-	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
-		status, detail := http.StatusOK, ""
-		if pool != nil {
-			switch err := db.CheckSchema(r.Context(), pool); {
-			case err == nil:
-			case errors.Is(err, db.ErrSchemaBehind):
-				telemetry.Logger(r.Context()).ErrorContext(r.Context(), "readiness: the database schema is behind this binary", "error", err)
-				status, detail = http.StatusServiceUnavailable, "the database schema is behind this binary: run `hearsay migrate up`"
-			default:
-				telemetry.Logger(r.Context()).ErrorContext(r.Context(), "readiness: the database cannot be reached", "error", err)
-				status, detail = http.StatusServiceUnavailable, "the database is unreachable"
-			}
-		}
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
+		state := local.Status()
 		var judgment *llm.JudgmentStatus
 		if len(judgments) > 0 {
 			value := llm.JudgmentStatus{Healthy: true}
@@ -42,12 +38,24 @@ func RegisterProbes(mux *http.ServeMux, pool *pgxpool.Pool, judgments ...llm.Jud
 				value = judgments[0].Status()
 			}
 			judgment = &value
+			if !value.Healthy {
+				state.Status, state.Detail = "failed", "the last judgment failed"
+			}
+		}
+		var activity *db.ActivitySnapshot
+		if accountant := db.PoolActivity(pool); accountant != nil {
+			value := accountant.Snapshot()
+			activity = &value
 		}
 		body, _ := json.Marshal(struct {
-			Status    string              `json:"status"`
-			Detail    string              `json:"detail,omitempty"`
-			Judgments *llm.JudgmentStatus `json:"judgments,omitempty"`
-		}{map[bool]string{true: "ok", false: "failed"}[status == http.StatusOK], detail, judgment})
+			LocalStatus
+			Judgments *llm.JudgmentStatus  `json:"judgments,omitempty"`
+			Database  *db.ActivitySnapshot `json:"database,omitempty"`
+		}{state, judgment, activity})
+		status := http.StatusOK
+		if state.Status != "ok" {
+			status = http.StatusServiceUnavailable
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
 		_, _ = w.Write(body)
@@ -69,7 +77,8 @@ func RunProbes(ctx context.Context, name, addr string, listener net.Listener, po
 		}
 	}
 	mux := http.NewServeMux()
-	RegisterProbes(mux, pool, judgments...)
+	local := readinessFrom(ctx)
+	RegisterLocalProbes(mux, pool, local, judgments...)
 	server := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,

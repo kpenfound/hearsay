@@ -32,17 +32,40 @@ All four services expose health endpoints. `connectors` and `api` also have appl
 connector's handler has to be reachable, the API is one, and every service has
 `/healthz` and `/readyz`. The paths under `/hooks/` are the
 connector runtime's and are mounted from it; `/v1/` and `/mcp` are the API's
-call layer, served twice; the two health endpoints are each service's own. The API and workers share the database/schema probe:
+call layer, served twice; the two health endpoints are each service's own.
 
-- `/healthz` is 200 while the process is up, and nothing else. It answers "is
-  this container alive", so it must not depend on anything that can be slow.
-- `/readyz` is "can this process do its job": the database reachable, its
-  schema acceptable to this binary — one query, not a ping, because
-  that is what turns the version check into a deployment that stops rather than
-  one that half-works — and the credentials present, which for a connector is
-  discharged at startup. It is 503 when the answer is no. Its body carries ids,
-  statuses and fixed sentences: readiness is served more widely than L0, so
-  nothing a source or Postgres said goes in it.
+- `/healthz` is 200 while the HTTP process is alive, including while it is
+  initializing or unable to perform its role.
+- `/readyz` reads local state only. It is 503 while initialization or the first
+  private-control observation is pending, when durable storage/control is
+  unavailable or at configured capacity, after an observed database/stage
+  failure, or when a worker lacks its required model capability. Failed judgments
+  make workers unready until a successful judgment. Source status remains part
+  of connector readiness. Errors are fixed sentences without source content,
+  credentials or database error text.
+
+Every Run validates the schema once at startup. Routine probes perform no
+Postgres operations and do not claim continuous database reachability. Real
+processing and demand operations update the last-known database status. Admitted
+stages report complete, incomplete and failed outcomes independently through
+`Readiness.ObserveStage`, which also labels their database work. A successful
+job, database operation or housekeeping stage cannot erase another stage's
+failure; that stage must complete successfully. `Readiness.StageResult` accepts
+additional role failures; coordinating callers may supply `Deps.Readiness`.
+
+A cancellable, joined monitor observes the authenticated private boundary once
+per second with a two-second deadline. It reports storage availability, pending
+records, retryable records, oldest acceptance and retained logical bytes without
+Postgres. A lost private owner causes unready status; a successful observation
+restores control health. Services without an injected/configured control boundary
+have no control monitor. Deployed commands always configure that boundary.
+
+Probe bodies include content-free database activity counters when the pool has
+Hearsay accounting. Counters cover acquisitions, connection attempts, statements,
+batches, copies and prepares by wake reason, plus actual open/closed sockets and
+socket writes/bytes across pooled and dedicated connections. Reads of these
+counters perform no IO. Treat them as cumulative per-process observations; take
+before/after snapshots after pool cleanup to measure a quiet interval.
 
 The API keeps a bounded, per-process cache of encoded bundles. Its key includes
 the caller, scope, directive and a committed revision of non-audit L0 events

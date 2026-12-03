@@ -94,6 +94,13 @@ func TestConversationServiceAcceptsLocallyAndReplaysOnlyAdmittedCutoff(t *testin
 			t.Error(err)
 		}
 	}()
+	if code, body := get(t, addr, "/healthz"); code != http.StatusOK {
+		t.Fatalf("startup health = %d %s", code, body)
+	}
+	startupQueries, startupConnections := observer.queries.Load(), observer.connections.Load()
+	if startupQueries == 0 || startupConnections == 0 {
+		t.Fatal("startup did not validate the schema")
+	}
 	post := func(key string) conversation.Accepted {
 		t.Helper()
 		code, raw := connectortest.PostWithToken(t, "http://"+addr+connector.HookPath(source), "agent-token",
@@ -134,8 +141,8 @@ func TestConversationServiceAcceptsLocallyAndReplaysOnlyAdmittedCutoff(t *testin
 	if got := lookup(first.Receipt); got.Status != inbox.Pending {
 		t.Fatalf("before admission = %+v", got)
 	}
-	if observer.queries.Load() != 0 || observer.connections.Load() != 0 {
-		t.Fatalf("acceptance and pending lookup used Postgres: queries=%d connections=%d", observer.queries.Load(), observer.connections.Load())
+	if observer.queries.Load() != startupQueries || observer.connections.Load() != startupConnections {
+		t.Fatalf("acceptance and pending lookup used Postgres: queries=%d connections=%d", observer.queries.Load()-startupQueries, observer.connections.Load()-startupConnections)
 	}
 	select {
 	case admissions <- cutoff:
@@ -151,7 +158,7 @@ func TestConversationServiceAcceptsLocallyAndReplaysOnlyAdmittedCutoff(t *testin
 	if replay.err != nil || !replay.result.Complete() || replay.result.Committed != 1 {
 		t.Fatalf("admitted replay = %+v, %v", replay.result, replay.err)
 	}
-	if observer.queries.Load() == 0 || observer.connections.Load() == 0 {
+	if observer.queries.Load() <= startupQueries {
 		t.Fatal("admitted replay did not exercise Postgres")
 	}
 	before := observer.queries.Load()

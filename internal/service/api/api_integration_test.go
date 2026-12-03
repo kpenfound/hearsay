@@ -27,6 +27,7 @@ import (
 	"github.com/kpenfound/hearsay/internal/l2"
 	"github.com/kpenfound/hearsay/internal/l3"
 	"github.com/kpenfound/hearsay/internal/principal"
+	"github.com/kpenfound/hearsay/internal/service"
 	"github.com/kpenfound/hearsay/internal/service/api"
 )
 
@@ -585,14 +586,20 @@ func TestMCPSpeaksTheProtocol(t *testing.T) {
 	}
 }
 
-func TestReadinessSaysWhenTheDatabaseIsGone(t *testing.T) {
+func TestReadinessReportsAnObservedDatabaseFailure(t *testing.T) {
 	closed := dbtest.Pool(t)
 	closed.Close()
 	calls, err := api.NewCalls(closed, config.Repo{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := httptest.NewServer(api.Handler(calls, closed))
+	local := service.NewReadiness()
+	local.Initialized()
+	ctx := service.WithReadiness(t.Context(), local)
+	if _, err := closed.Exec(ctx, "SELECT 1"); err == nil {
+		t.Fatal("closed pool query succeeded")
+	}
+	server := httptest.NewServer(api.Handler(calls, closed, local))
 	defer server.Close()
 	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL+"/readyz", nil)
 	resp, err := http.DefaultClient.Do(req)
@@ -601,7 +608,7 @@ func TestReadinessSaysWhenTheDatabaseIsGone(t *testing.T) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(body), "unreachable") {
+	if resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(body), "last database operation failed") {
 		t.Errorf("GET /readyz with the database gone = %d %s, want 503 saying so", resp.StatusCode, body)
 	}
 }

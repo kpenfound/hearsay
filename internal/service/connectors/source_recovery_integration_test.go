@@ -122,6 +122,14 @@ func TestShippedPushSourcesRecoverThroughServiceWiring(t *testing.T) {
 				}, ready
 			}
 			addr, stop, _ := launch(fault, false)
+			if code, _ := get(t, addr, "/healthz"); code != http.StatusOK {
+				t.Fatalf("startup health = %d", code)
+			}
+			startupQueries := observer.queries.Load()
+			startupConnections := observer.connections.Load()
+			if startupQueries == 0 || startupConnections == 0 {
+				t.Fatal("startup did not validate the schema")
+			}
 			post := func(token, body string) (int, string) {
 				header := connectortest.Bearer(token)
 				key := "source-request"
@@ -164,8 +172,24 @@ func TestShippedPushSourcesRecoverThroughServiceWiring(t *testing.T) {
 				wantCount++
 			}
 
-			if observer.queries.Load() != 0 || observer.connections.Load() != 0 {
-				t.Fatalf("source acceptance woke Postgres: %d queries, %d connections", observer.queries.Load(), observer.connections.Load())
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+addr+connector.HookPath(source)+"/receipts/"+accepted.Receipt.ID, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", "Bearer "+tt.token)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var pending push.ReceiptStatus
+			err = json.NewDecoder(resp.Body).Decode(&pending)
+			_ = resp.Body.Close()
+			if err != nil || resp.StatusCode != http.StatusOK || pending.Status != inbox.Pending || pending.Receipt.ID != accepted.Receipt.ID {
+				t.Fatalf("pending receipt = %d %+v, %v", resp.StatusCode, pending, err)
+			}
+
+			if queries, connections := observer.queries.Load()-startupQueries, observer.connections.Load()-startupConnections; queries != 0 || connections != 0 {
+				t.Fatalf("source acceptance woke Postgres: %d queries, %d connections", queries, connections)
 			}
 			cutoff, err := store.CaptureCutoff(t.Context(), "window")
 			if err != nil {

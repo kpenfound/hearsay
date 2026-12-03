@@ -7,7 +7,7 @@ base = "dag://hearsay/go-test-base"
 goflags = "-tags=integration -race"
 
 [modules.dagger-dang-sdk]
-source = "github.com/dagger/dang-sdk@v1.0.1"
+source = ".dagger/vendor/dang-sdk"
 
 [modules.hearsay]
 source = ".dagger/modules/hearsay"

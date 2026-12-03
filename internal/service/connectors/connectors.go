@@ -52,6 +52,8 @@ const shutdownGrace = 5 * time.Second
 
 // Deps are the dependencies the process builds and hands to [Run].
 type Deps struct {
+	// Readiness receives local stage and dependency reports. Nil creates one for this run.
+	Readiness *service.Readiness
 	// Control is the durable owner or a private client for source-sharded processes.
 	Control inbox.Backend
 	// RunIngestion drives explicitly admitted cutoff replay; nil admits no replay.
@@ -132,6 +134,13 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 	if (deps.RunIngestion != nil || deps.RunSources != nil) && (deps.Control == nil || deps.Pool == nil) {
 		return errors.New("admitted ingestion requires durable control and a Postgres pool")
 	}
+	local, stopReadiness, err := service.InitializeReadiness(ctx, deps.Pool, deps.Control, cfg.Control, deps.Readiness)
+	if err != nil {
+		return err
+	}
+	defer stopReadiness()
+	ctx = service.WithReadiness(db.WithWake(ctx, db.Ingestion), local)
+
 	sink, cursors, err := stores(deps)
 	if err != nil {
 		return err
@@ -181,7 +190,7 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
 	server := &http.Server{
-		Handler:           handler(runtime, deps.Pool),
+		Handler:           handler(runtime, deps.Pool, local),
 		ReadHeaderTimeout: 10 * time.Second,
 
 		BaseContext: func(net.Listener) context.Context { return context.WithoutCancel(ctx) },
@@ -384,7 +393,7 @@ func Selection(sources []string) string {
 	return strings.Join(sources, ",")
 }
 
-func handler(runtime *connector.Runtime, pool *pgxpool.Pool) http.Handler {
+func handler(runtime *connector.Runtime, pool *pgxpool.Pool, local *service.Readiness) http.Handler {
 	mux := http.NewServeMux()
 
 	mux.Handle(connector.HookPrefix, runtime.Handler())
@@ -393,7 +402,7 @@ func handler(runtime *connector.Runtime, pool *pgxpool.Pool) http.Handler {
 		fmt.Fprintln(w, "ok")
 	})
 	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, readiness(r.Context(), runtime, pool))
+		writeJSON(w, readiness(r.Context(), runtime, pool, local))
 	})
 	return mux
 }
@@ -408,35 +417,29 @@ type Readiness struct {
 	Status connector.HealthStatus `json:"status"`
 	// Detail says what is wrong in the runtime's own words, which are a fixed
 	// set of sentences rather than anything a source or Postgres said.
-	Detail  string                   `json:"detail,omitempty"`
-	Sources []connector.SourceHealth `json:"sources"`
+	Detail   string                   `json:"detail,omitempty"`
+	Sources  []connector.SourceHealth `json:"sources"`
+	Backlog  *inbox.Stats             `json:"backlog,omitempty"`
+	Database *db.ActivitySnapshot     `json:"database,omitempty"`
 }
 
-func readiness(ctx context.Context, runtime *connector.Runtime, pool *pgxpool.Pool) Readiness {
+func readiness(ctx context.Context, runtime *connector.Runtime, pool *pgxpool.Pool, local *service.Readiness) Readiness {
 	health := runtime.Health(ctx)
-	out := Readiness{Status: health.Status, Sources: health.Sources}
-	if pool == nil {
-		return out
+	state := local.Status()
+	out := Readiness{Status: health.Status, Sources: health.Sources, Backlog: state.Backlog}
+	if state.Status != "ok" {
+		out.Status, out.Detail = connector.HealthStatus(state.Status), state.Detail
 	}
-
-	log := telemetry.Logger(ctx)
-	switch err := db.CheckSchema(ctx, pool); {
-	case err == nil:
-	case errors.Is(err, db.ErrSchemaBehind):
-		log.ErrorContext(ctx, "readiness: the database schema is behind this binary", "error", err)
-		out.Status = connector.HealthFailed
-		out.Detail = "the database schema is behind this binary: run `hearsay migrate up`"
-	default:
-		log.ErrorContext(ctx, "readiness: the database cannot be reached", "error", err)
-		out.Status = connector.HealthFailed
-		out.Detail = "the database is unreachable"
+	if accountant := db.PoolActivity(pool); accountant != nil {
+		value := accountant.Snapshot()
+		out.Database = &value
 	}
 	return out
 }
 
 func writeJSON(w http.ResponseWriter, body Readiness) {
 	status := http.StatusOK
-	if body.Status == connector.HealthFailed {
+	if body.Status != connector.HealthOK && body.Status != connector.HealthDegraded {
 		status = http.StatusServiceUnavailable
 	}
 	w.Header().Set("Content-Type", "application/json")

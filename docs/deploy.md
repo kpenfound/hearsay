@@ -570,8 +570,11 @@ from Jev's yes/no answers, and require it: the configuration's
 `llm.judgments` names the model, and `HEARSAY_JEV_API_KEY` (or the configured
 `api_key_env`) is supplied to those two services alone. Either refuses to start
 without them. A Jev call that fails after its retries fails the job, which the
-queue retries. Worker `/readyz` still returns 200 when database and schema
-health permit it, and its `judgments` object reports `healthy`,
+queue retries. Worker `/readyz` is 503 after a failed last judgment until a
+successful judgment. Routine probes read local initialization, private
+storage/control and last-known processing status without querying Postgres.
+Startup validates the schema; deliberate `hearsay diagnose database` checks may
+wake Postgres. The `judgments` object reports `healthy`,
 `last_failure`, `observations`, `attempts` and `failures`. Health endpoints
 remain unauthenticated and report no source text. Bundle and search,
 authorization, standing, command and gesture application and deletion never

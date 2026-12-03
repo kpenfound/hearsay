@@ -221,7 +221,11 @@ second decision path. Each answer is journaled atomically with the output it
 decided, against the effective input identities it read, so a rerun over the
 same inputs reuses it and an upgrade never reinterprets a past judgment. ACLs
 and operator deletion cover the journal. Workers report Jev's health through
-the `judgments` object in `/readyz`, without becoming unready.
+the `judgments` object in `/readyz`. A failed last judgment makes the worker
+unready until a successful judgment. Readiness reads only local initialization,
+private storage/control and last-known processing status; it never queries
+Postgres. Startup validates the schema, explicit `hearsay diagnose database`
+checks remain available, and deployed migrations run separately.
 
 Bundle assembly, search, standing, authorization, command and gesture
 application and deletion make no judgment calls. Confidence is not validated

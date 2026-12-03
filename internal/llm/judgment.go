@@ -114,8 +114,7 @@ func (r JudgmentResult) Err() error {
 	return &JudgmentError{Failure: r.Failure}
 }
 
-// JudgmentStatus is what readiness reports about Jev. A failing Jev does not
-// fail readiness: the jobs that need it fail and are retried.
+// JudgmentStatus is the last-known local judgment health reported by readiness.
 type JudgmentStatus struct {
 	Healthy      bool            `json:"healthy"`
 	LastFailure  JudgmentFailure `json:"last_failure,omitempty"`

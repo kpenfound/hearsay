@@ -73,6 +73,7 @@ import (
 
 	"github.com/kpenfound/hearsay/internal/config"
 	"github.com/kpenfound/hearsay/internal/connector/discord"
+	"github.com/kpenfound/hearsay/internal/db"
 	"github.com/kpenfound/hearsay/internal/inbox"
 	"github.com/kpenfound/hearsay/internal/l1"
 	"github.com/kpenfound/hearsay/internal/llm"
@@ -95,6 +96,8 @@ const shutdownGrace = 5 * time.Second
 
 // Deps are the dependencies the process builds and hands to Run.
 type Deps struct {
+	// Readiness receives local stage and dependency reports. Nil creates one for this run.
+	Readiness *service.Readiness
 	// Control is the authenticated private durable boundary; only connectors opens storage.
 	Control inbox.Backend
 	// Pool is the database. The caller owns it and closes it.
@@ -132,6 +135,13 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 	if deps.Pool == nil {
 		return errors.New("the API needs a database: pass --database-url or set HEARSAY_DATABASE_URL")
 	}
+	local, stopReadiness, err := service.InitializeReadiness(ctx, deps.Pool, deps.Control, cfg.Control, deps.Readiness)
+	if err != nil {
+		return err
+	}
+	defer stopReadiness()
+	ctx = service.WithReadiness(db.WithWake(ctx, db.Demand), local)
+
 	log := telemetry.Logger(ctx)
 	embedder, err := embedTier(deps.LLM)
 	if err != nil {
@@ -155,7 +165,7 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 			return fmt.Errorf("listening on %s: %w", addr, err)
 		}
 	}
-	handler := Handler(calls, deps.Pool)
+	handler := Handler(calls, deps.Pool, local)
 	var interactions *Interactions
 	if len(deps.Discord) > 0 {
 		if interactions, err = NewInteractions(deps.Pool, cfg.Repo, deps.Discord...); err != nil {
@@ -236,9 +246,9 @@ func embedTier(registry llm.Registry) (l1.Embedder, error) {
 }
 
 // Handler is the API's HTTP surface: the calls over HTTP and over MCP, and the
-// two endpoints every service has. A nil pool serves readiness without the
-// database check.
-func Handler(calls *Calls, pool *pgxpool.Pool) http.Handler {
+// two endpoints every service has. Readiness uses supplied local status.
+// A caller without status is responsible for initialization before serving.
+func Handler(calls *Calls, pool *pgxpool.Pool, local ...*service.Readiness) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/{call}", func(w http.ResponseWriter, r *http.Request) {
 		caller, authErr := calls.auth.authenticate(r.Header)
@@ -271,7 +281,11 @@ func Handler(calls *Calls, pool *pgxpool.Pool) http.Handler {
 		_, _ = w.Write(body)
 	})
 	mux.Handle("/mcp", MCP(calls))
-	service.RegisterProbes(mux, pool)
+	if len(local) > 0 {
+		service.RegisterLocalProbes(mux, pool, local[0])
+	} else {
+		service.RegisterProbes(mux, pool)
+	}
 	return mux
 }
 

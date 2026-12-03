@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"net"
-	"net/http"
 	"testing"
 	"time"
 
@@ -14,20 +13,27 @@ import (
 
 	"github.com/kpenfound/hearsay/internal/control"
 	"github.com/kpenfound/hearsay/internal/control/controltest"
+	"github.com/kpenfound/hearsay/internal/db"
 	"github.com/kpenfound/hearsay/internal/db/dbtest"
 	"github.com/kpenfound/hearsay/internal/l1"
 	"github.com/kpenfound/hearsay/internal/llm"
+	"github.com/kpenfound/hearsay/internal/poll"
 	"github.com/kpenfound/hearsay/internal/queue"
+	"github.com/kpenfound/hearsay/internal/service"
 	"github.com/kpenfound/hearsay/internal/service/distiller"
+	"github.com/kpenfound/hearsay/internal/service/servicetest"
 )
 
 func TestDistillerTouchesPostgresOnlyDuringAdmission(t *testing.T) {
 	pool := dbtest.Scratch(t, "distill_stage")
 	src := dbtest.UniqueID()
 	ingest(t, pool, fixtureEvents(src))
-	cfg := pool.Config()
-	activity := &dbtest.Activity{}
-	activity.Instrument(cfg)
+	cfg, err := db.PoolConfig(pool.Config().ConnConfig.ConnString())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.MaxConnIdleTime = 100 * time.Millisecond
+	activity := cfg.ConnConfig.Tracer.(*db.Activity)
 	workerPool, err := pgxpool.NewWithConfig(t.Context(), cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -46,11 +52,12 @@ func TestDistillerTouchesPostgresOnlyDuringAdmission(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	local := service.NewReadiness()
 	ctx, cancel := context.WithCancel(t.Context())
 	stopped := make(chan error, 1)
 	go func() {
 		stopped <- distiller.Run(ctx, testConfig(src), distiller.Deps{Control: backend,
-			Pool: workerPool, Listener: listener, LLM: registry, Judgments: fixtureJev(t).judgments(),
+			Pool: workerPool, Readiness: local, Listener: listener, LLM: registry, Judgments: fixtureJev(t).judgments(),
 			Pump: distiller.PumpOptions{Quiet: 100 * time.Millisecond, MaxDelay: 100 * time.Millisecond}})
 	}()
 	defer func() {
@@ -64,21 +71,10 @@ func TestDistillerTouchesPostgresOnlyDuringAdmission(t *testing.T) {
 			t.Error("distiller did not join its stage on cancellation")
 		}
 	}()
-	health := func() {
-		t.Helper()
-		req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+listener.Addr().String()+"/healthz", nil)
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			t.Fatal(resp.Status)
-		}
-	}
-	health()
-	if activity.Total() != 0 {
-		t.Fatalf("unadmitted service made %d Postgres operations", activity.Total())
+	poll.Within(t, "service readiness", 5*time.Second, func() bool { return local.Status().Status == "ok" })
+	servicetest.QuietAfterCleanup(t, workerPool, listener)
+	if activity.Snapshot().Reasons[db.Startup].Queries == 0 {
+		t.Fatal("startup schema validation was not accounted")
 	}
 	a := control.Assignment{ID: "distillation", WindowID: "window", Participant: distiller.Name,
 		Stage: control.Distill, Fence: fence, ExpiresAt: time.Now().Add(20 * time.Second)}
@@ -101,18 +97,28 @@ func TestDistillerTouchesPostgresOnlyDuringAdmission(t *testing.T) {
 	if evidence.Feed.Events == 0 || evidence.Jobs.Completed != 3 || !evidence.Jobs.Complete() {
 		t.Fatalf("committed stage evidence = %+v", evidence)
 	}
-	if activity.Queries.Load() == 0 {
-		t.Fatal("admitted stage did not exercise the traced database")
+	processed := activity.Snapshot()
+	if processed.Reasons[db.Distillation].Queries == 0 || processed.Reasons[db.Demand].Queries != 0 {
+		t.Fatalf("admitted stage reasons = %+v", processed.Reasons)
 	}
-	before := activity.Total()
-	health()
-	timer := time.NewTimer(2500 * time.Millisecond)
-	defer timer.Stop()
-	<-timer.C
-	health()
-	if activity.Total() != before {
-		t.Fatalf("quiet service made %d Postgres operations", activity.Total()-before)
+	servicetest.QuietAfterCleanup(t, workerPool, listener)
+	current, err := control.Read[control.Assignment](t.Context(), backend, control.Assignments, distiller.Name)
+	if err != nil {
+		t.Fatal(err)
 	}
+	a.ID, a.Stage, a.ExpiresAt = "maintenance", control.Housekeeping, time.Now().Add(20*time.Second)
+	if _, err := control.Put(t.Context(), backend, control.Assignments, distiller.Name, current.Version, fence, a); err != nil {
+		t.Fatal(err)
+	}
+	maintained, err := control.Wait[control.Completion](check, backend, control.Completions, a.ID, 0)
+	if err != nil || !maintained.Value.Complete {
+		t.Fatalf("housekeeping = %+v, %v", maintained, err)
+	}
+	after := activity.Snapshot()
+	if after.Reasons[db.Housekeeping].Queries == 0 || after.Reasons[db.Distillation] != processed.Reasons[db.Distillation] {
+		t.Fatalf("housekeeping reasons = %+v", after.Reasons)
+	}
+	servicetest.QuietAfterCleanup(t, workerPool, listener)
 	stored, err := l1.New(pool).List(t.Context(), l1.ListOptions{Source: src})
 	if err != nil || len(stored) != 3 {
 		t.Fatalf("committed documents = %d, %v", len(stored), err)

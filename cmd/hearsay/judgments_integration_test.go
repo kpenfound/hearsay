@@ -205,24 +205,34 @@ func (w *jevWorld) readiness(t *testing.T) []llm.JudgmentStatus {
 	client := http.Client{Timeout: time.Second}
 	var out []llm.JudgmentStatus
 	for _, url := range w.probes {
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, url, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var body struct {
-			Status    string
-			Judgments llm.JudgmentStatus
-		}
-		err = json.NewDecoder(resp.Body).Decode(&body)
-		_ = resp.Body.Close()
-		if err != nil || resp.StatusCode != http.StatusOK || body.Status != "ok" {
-			t.Fatalf("readyz %s: %d %+v %v", url, resp.StatusCode, body, err)
-		}
-		out = append(out, body.Judgments)
+		await(t, func() bool {
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, url, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var body struct {
+				Status    string
+				Judgments llm.JudgmentStatus
+			}
+			err = json.NewDecoder(resp.Body).Decode(&body)
+			_ = resp.Body.Close()
+			wantCode, wantStatus := http.StatusOK, "ok"
+			if !body.Judgments.Healthy {
+				wantCode, wantStatus = http.StatusServiceUnavailable, "failed"
+			}
+			if err == nil && resp.StatusCode == http.StatusServiceUnavailable && body.Status == "initializing" && body.Judgments.Healthy {
+				return false
+			}
+			if err != nil || resp.StatusCode != wantCode || body.Status != wantStatus {
+				t.Fatalf("readyz %s: %d %+v %v", url, resp.StatusCode, body, err)
+			}
+			out = append(out, body.Judgments)
+			return true
+		})
 	}
 	return out
 }

@@ -21,7 +21,7 @@
 // code that decides from its answers, and the loop. A failed model or Jev call
 // fails the job, and the queue retries it.
 //
-// Health probes are served on :8083 by default.
+// Health probes are served on :8083 by default; readiness reports local role status.
 package assertworker
 
 import (
@@ -38,6 +38,7 @@ import (
 	"github.com/kpenfound/hearsay/internal/config"
 	"github.com/kpenfound/hearsay/internal/connector"
 	"github.com/kpenfound/hearsay/internal/control"
+	"github.com/kpenfound/hearsay/internal/db"
 	"github.com/kpenfound/hearsay/internal/inbox"
 	"github.com/kpenfound/hearsay/internal/l0"
 	"github.com/kpenfound/hearsay/internal/l1"
@@ -56,6 +57,8 @@ const DefaultListen = ":8083"
 
 // Deps are what the process builds and hands to [Run].
 type Deps struct {
+	// Readiness receives local stage and dependency reports. Nil creates one for this run.
+	Readiness *service.Readiness
 	// Control is the authenticated private durable boundary; only connectors opens storage.
 	Control inbox.Backend
 	// Connectors describes optional source capabilities to the worker.
@@ -101,6 +104,13 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 	if deps.Pool == nil {
 		return errors.New("the assertion worker needs a database: pass --database-url or set HEARSAY_DATABASE_URL")
 	}
+	local, stopReadiness, err := service.InitializeReadiness(ctx, deps.Pool, deps.Control, cfg.Control, deps.Readiness)
+	if err != nil {
+		return err
+	}
+	defer stopReadiness()
+	ctx = service.WithReadiness(db.WithWake(ctx, db.Assertion), local)
+
 	log := telemetry.Logger(ctx)
 	addr := deps.Listen
 	if addr == "" {
@@ -110,14 +120,15 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 		return service.RunProbes(ctx, Name, addr, deps.Listener, deps.Pool, deps.Judgments)
 	}
 	if deps.LLM == nil {
+		local.ModelUnavailable()
 		log.WarnContext(ctx, "no model tiers: nothing is asserted, pass --config")
 		return service.RunAll(ctx, map[string]service.RunFunc{
 			"probes": probes,
 			"stages": func(ctx context.Context) error {
 				return control.RunParticipant(ctx, deps.Control, Name, []control.Stage{control.Assert, control.Housekeeping},
-					func(context.Context, control.Assignment) (control.StageResult, error) {
+					local.ObserveStage(func(context.Context, control.Assignment) (control.StageResult, error) {
 						return control.StageResult{Code: "model_unavailable"}, nil
-					})
+					}))
 			},
 		})
 	}
@@ -143,7 +154,7 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 		"probes": probes,
 		"stages": func(ctx context.Context) error {
 			return control.RunParticipant(ctx, deps.Control, Name, []control.Stage{control.Assert, control.Housekeeping},
-				func(ctx context.Context, assignment control.Assignment) (control.StageResult, error) {
+				local.ObserveStage(func(ctx context.Context, assignment control.Assignment) (control.StageResult, error) {
 					evidence := StageEvidence{Followers: map[string]int{}}
 					if assignment.Stage == control.Housekeeping {
 						jobs, err := worker.Maintain(ctx)
@@ -177,7 +188,7 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 					}
 					evidence.Jobs, err = worker.Drain(ctx)
 					return evidence.result(), err
-				})
+				}))
 		},
 	})
 }

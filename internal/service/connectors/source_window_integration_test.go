@@ -5,6 +5,7 @@ package connectors_test
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
@@ -71,7 +72,8 @@ func TestVaultServiceCollectsAndRetractsOnlyDuringSourceAdmission(t *testing.T) 
 		}
 		sourceReady := make(chan func(context.Context, uint64) error, 1)
 		ingestReady := make(chan *ingress.Drainer, 1)
-		_, stop := run(t, &config.Config{Repo: config.Repo{Sources: []connector.SourceConfig{src}}}, connectors.Deps{
+		beforeQueries, beforeConnections := observer.queries.Load(), observer.connections.Load()
+		addr, stop := run(t, &config.Config{Repo: config.Repo{Sources: []connector.SourceConfig{src}}}, connectors.Deps{
 			Pool: pool, Control: backend, Registry: reg,
 			RunSources: func(ctx context.Context, source func(context.Context, uint64) error) error {
 				sourceReady <- source
@@ -80,7 +82,23 @@ func TestVaultServiceCollectsAndRetractsOnlyDuringSourceAdmission(t *testing.T) 
 			},
 			RunIngestion: func(ctx context.Context, d *ingress.Drainer) error { ingestReady <- d; <-ctx.Done(); return nil },
 		})
-		return admitted{source: <-sourceReady, drain: <-ingestReady}, func() {
+		work := admitted{source: <-sourceReady, drain: <-ingestReady}
+		if code, body := get(t, addr, "/healthz"); code != http.StatusOK {
+			t.Fatalf("startup health = %d %s", code, body)
+		}
+		startupQueries, startupConnections := observer.queries.Load(), observer.connections.Load()
+		if startupQueries <= beforeQueries || startupConnections == 0 {
+			t.Fatal("startup did not validate the schema")
+		}
+		t.Logf("startup used %d queries, %d new connections", startupQueries-beforeQueries, startupConnections-beforeConnections)
+		time.Sleep(50 * time.Millisecond)
+		if _, err := backend.Stats(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if queries, connections := observer.queries.Load()-startupQueries, observer.connections.Load()-startupConnections; queries != 0 || connections != 0 {
+			t.Fatalf("idle vault service used Postgres: %d queries, %d connections", queries, connections)
+		}
+		return work, func() {
 			if err := stop(); err != nil {
 				t.Error(err)
 			}
@@ -89,9 +107,6 @@ func TestVaultServiceCollectsAndRetractsOnlyDuringSourceAdmission(t *testing.T) 
 	fault := &lostSourceResponse{Backend: store}
 	fault.accept.Store(true)
 	work, stop := launch(fault)
-	if observer.queries.Load() != 0 || observer.connections.Load() != 0 {
-		t.Fatal("idle vault service used Postgres")
-	}
 	if err := work.source(t.Context(), 0); err == nil {
 		t.Fatal("source admission ignored lost acceptance")
 	}
@@ -124,15 +139,16 @@ func TestVaultServiceCollectsAndRetractsOnlyDuringSourceAdmission(t *testing.T) 
 	if err != nil || !state.Done {
 		t.Fatalf("history checkpoint = %+v, %v", state, err)
 	}
+	beforeQueries, beforeConnections := observer.queries.Load(), observer.connections.Load()
 	if err := os.Remove(file); err != nil {
 		t.Fatal(err)
 	}
-	before := observer.queries.Load()
+	time.Sleep(50 * time.Millisecond)
 	if _, err := store.Stats(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if observer.queries.Load() != before {
-		t.Fatal("filesystem change caused an idle Postgres operation")
+	if queries, connections := observer.queries.Load()-beforeQueries, observer.connections.Load()-beforeConnections; queries != 0 || connections != 0 {
+		t.Fatalf("filesystem change caused idle Postgres activity: %d queries, %d connections", queries, connections)
 	}
 	if err := work.source(t.Context(), 0); err != nil {
 		t.Fatal(err)

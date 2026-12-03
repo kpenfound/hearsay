@@ -1624,8 +1624,9 @@ Every answer is recorded in the judgment journal with the inputs it read, and
 a later run over the same inputs reuses it rather than asking again, so a model
 upgrade never reinterprets a judgment already made. Worker `/readyz` reports
 `judgments.healthy`, `last_failure`, `observations`, `attempts` and `failures`;
-a failing Jev does not make a worker unready, because the jobs that need it
-fail and are retried. Reads, search, authorization, standing, human commands
+a failed last judgment makes the worker unready until a successful judgment.
+Routine readiness reads local status without querying Postgres. Reads, search,
+authorization, standing, human commands
 and gestures, and deletion never call Jev. Confidence is not correctness:
 negation, ambiguous topics, proposal-versus-decision and adversarial text are
 worth measuring on a team's own sources with `hearsay eval judgments`.

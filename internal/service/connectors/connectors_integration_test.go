@@ -5,6 +5,7 @@ package connectors_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"slices"
 	"strings"
@@ -127,51 +128,28 @@ func TestTheServiceIngestsIntoL0AndKeepsItsPosition(t *testing.T) {
 	}
 }
 
-func TestReadyzFailsWhenTheDatabaseIsUnreachable(t *testing.T) {
-	pool := dbtest.Pool(t)
-	pool.Close()
-
-	addr, stop := run(t, &config.Config{}, connectors.Deps{
-		Pool:    pool,
-		Sink:    &connector.Recorder{},
-		Cursors: connector.NewMemoryCursors(),
-	})
-	code, body := get(t, addr, "/readyz")
-	if code != http.StatusServiceUnavailable {
-		t.Errorf("GET /readyz with an unreachable database = %d, want 503: %s", code, body)
-	}
-
-	for _, secret := range []string{"127.0.0.1", "hearsay@", "closed"} {
-		if strings.Contains(body, secret) {
-			t.Errorf("the readiness body carries %q, which is the operator's to read in the log: %s", secret, body)
-		}
-	}
-	if err := stop(); err != nil {
-		t.Fatalf("Run() = %v, want nil", err)
-	}
-}
-
-func TestReadyzFailsWhenTheSchemaIsBehindTheBinary(t *testing.T) {
-	pool, err := db.Open(t.Context(), dbtest.Create(t, "hearsay_behind"))
-	if err != nil {
-		t.Fatalf("Open() = %v, want no error", err)
-	}
-	defer pool.Close()
-
-	addr, stop := run(t, &config.Config{}, connectors.Deps{
-		Pool:    pool,
-		Sink:    &connector.Recorder{},
-		Cursors: connector.NewMemoryCursors(),
-	})
-	code, body := get(t, addr, "/readyz")
-	if code != http.StatusServiceUnavailable {
-		t.Errorf("GET /readyz against an unmigrated database = %d, want 503: %s", code, body)
-	}
-	if !strings.Contains(body, "migrate up") {
-		t.Errorf("the readiness body does not say what to run: %s", body)
-	}
-	if err := stop(); err != nil {
-		t.Fatalf("Run() = %v, want nil", err)
+func TestStartupRejectsAnUnavailableOrUnmigratedDatabase(t *testing.T) {
+	for _, tc := range []string{"unavailable", "schema behind"} {
+		t.Run(tc, func(t *testing.T) {
+			pool := dbtest.Pool(t)
+			if tc == "unavailable" {
+				pool.Close()
+			} else {
+				var err error
+				pool, err = db.Open(t.Context(), dbtest.Create(t, "hearsay_behind"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer pool.Close()
+			}
+			err := connectors.Run(t.Context(), &config.Config{}, connectors.Deps{Pool: pool, Sink: &connector.Recorder{}, Cursors: connector.NewMemoryCursors()})
+			if err == nil {
+				t.Fatal("startup accepted an unusable database")
+			}
+			if tc == "schema behind" && !errors.Is(err, db.ErrSchemaBehind) {
+				t.Fatalf("startup = %v", err)
+			}
+		})
 	}
 }
 

@@ -72,6 +72,10 @@ and the dev stack.
 | `dagger-dang-sdk:stale` | Dang SDK | fails if the SDK would regenerate anything under `.dagger` |
 | `dagger-skill:stale` | Dagger skill | fails if the vendored Dagger skill under `.claude/skills/dagger` is out of date |
 
+The Dang SDK and its helper are repository-local modules under
+[`.dagger/vendor`](.dagger/vendor/README.md). That document records their
+source commits, compiler compatibility edits and update procedure.
+
 `dagger check -l` shows collection dimensions as `*`. Use
 `dagger check -l --all --go` to expand the Go packages and tests, and
 `dagger check --go` to execute their test and generate staleness checks.

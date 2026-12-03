@@ -229,8 +229,10 @@ this package has no reload path to maintain.
 `hearsay distiller` serves `/healthz` and `/readyz` on `--listen` (default
 `:8082`, environment `HEARSAY_DISTILLER_LISTEN`). `hearsay assert-worker`
 serves the same paths on `--listen` (default `:8083`, environment
-`HEARSAY_ASSERT_WORKER_LISTEN`). Both use the API's database and schema
-readiness response. `hearsay all` runs these listeners too; move them with
+`HEARSAY_ASSERT_WORKER_LISTEN`). Both use local initialization, private storage/control and last-known
+processing/judgment status for readiness. A worker with no model tier is alive
+but unready. Routine probes never query Postgres. `hearsay all` runs these
+listeners too; move them with
 `--distiller-listen` and `--assert-worker-listen`.
 
 **Belongs here:** flag parsing, building config and dependencies, and calling
@@ -256,3 +258,10 @@ existing retained writable directory and `--data-retained`. Clients take
 public webhooks, API routes and probes. The full flag/environment table, storage
 limits, retention and setup requirements are in
 [durable owner configuration](../../docs/config.md#durable-owner-and-private-clients).
+
+`hearsay diagnose database --database-url "$HEARSAY_DATABASE_URL" --timeout 10s`
+intentionally connects to Postgres and verifies the schema. Success prints JSON
+with content-free connection/operation counters; database or schema failure exits
+with an error. This is an operator diagnostic, not a readiness command. Deployed
+services validate the schema at startup and never migrate it; run `hearsay migrate
+up` separately before rollout. Development `all` remains the migration exception.
