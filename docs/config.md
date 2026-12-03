@@ -2018,3 +2018,68 @@ Named deliberately, so that the absence is a decision rather than an oversight.
   from ([human feedback loop](design.md#human-feedback-loop)).
 - **Secrets.** Configuration names an environment variable; it never holds a
   value. How that variable is populated is the deployment's business.
+
+## Durable owner and private clients
+
+The service subcommands take process flags or environment variables for local
+durable storage and private coordination. These settings are separate from the
+GitOps YAML schema and from public webhook/API routing. Migration and diagnostic
+commands do not open the inbox.
+
+| Flag | Environment | Default / requirement |
+|---|---|---|
+| `--control-mode` | `HEARSAY_CONTROL_MODE` | `owner` for connectors and development all-mode; `client` for API and workers. Source shards use `client`. Empty or unknown modes are refused. |
+| `--data-dir` | `HEARSAY_DATA_DIR` | Required for an owner: existing absolute directory on retained writable local storage. Clients refuse this setting. |
+| `--data-retained` | `HEARSAY_DATA_RETAINED` | `false`; an owner requires `true`, acknowledging volume retention across replacement containers. |
+| `--control-listen` | `HEARSAY_CONTROL_LISTEN` | `127.0.0.1:8084`; owner only, separate private listener. |
+| `--control-url` | `HEARSAY_CONTROL_URL` | `http://127.0.0.1:8084`; clients address the sole owner. |
+| `--deployment` | `HEARSAY_DEPLOYMENT` | Required stable deployment identity, matching on every peer and on retained storage. |
+| `--control-token-env` | `HEARSAY_CONTROL_TOKEN_ENV` | `HEARSAY_CONTROL_TOKEN`; names an environment variable containing at least 32 credential bytes. |
+| `--inbox-max-bytes` | `HEARSAY_INBOX_MAX_BYTES` | `1073741824` (1 GiB) logical retained budget, including identity hashes and local state; minimum 4096. |
+| `--inbox-max-pending` | `HEARSAY_INBOX_MAX_PENDING` | `100000` unresolved records; positive. |
+| `--inbox-max-payload` | `HEARSAY_INBOX_MAX_PAYLOAD` | `1048576` (1 MiB) per record or state value; positive, at most 4 MiB. |
+| `--inbox-outcome-retention` | `HEARSAY_INBOX_OUTCOME_RETENTION` | `168h` (seven days) after a resolved outcome; positive Go duration. |
+
+Flags override environment values. Invalid environment values refuse startup.
+The data directory must grant its owner read/write/search and must not grant group
+or world write permission; the database file is mode 0600. The runtime validates
+these permissions, integrity, schema, deployment and configuration digest, and
+refuses a second writer. The operator's retention acknowledgement is required
+because a process cannot establish a volume's survival across container deletion.
+Do not point it at temporary storage, a shared network filesystem or a mount used
+by another owner. API and worker processes connect over the private boundary and
+must not mount the database. All peers load the same configuration digest.
+
+Provision the owner directory and supply the private credential through the
+service environment or secret mechanism, then start the owner:
+
+```sh
+hearsay connectors --config ./hearsay.yaml --deployment team \\
+  --data-dir /var/lib/hearsay --data-retained --control-listen 127.0.0.1:8084
+hearsay api --config ./hearsay.yaml --deployment team \\
+  --control-url http://127.0.0.1:8084
+```
+
+These commands also require the ordinary database and source/model settings for
+their service roles. Inbox append, receipt lookup, cursor/resync state and private
+messages themselves do not use Postgres. Development `hearsay all` uses one
+owner with shared interfaces; give it the same retained-directory and identity
+flags. Additional connectors processes use `--control-mode client`, an explicit
+source selection and the owner's URL, with no data-directory setting.
+
+For separate hosts or pods, bind the owner to an isolated service address and
+restrict connectivity to trusted Hearsay peers. Plain HTTP requires a trusted
+private network or encrypted service tunnel; HTTPS URLs can terminate at a private
+TLS proxy. The credential is a service secret with access to pending work, not a
+public API token. Never expose the private port through public ingress.
+
+Capacity and storage failures refuse acceptance. Retention removes only resolved
+payloads/outcomes; pending and retryable records remain. Expired, unknown and
+foreign receipts all return not found, which must not be interpreted as a success.
+Minimal identity hashes remain budgeted so retries cannot reaccept expired work.
+The logical budget differs from physical filesystem usage; leave room for bbolt
+pages and file growth. Recovery reattaches the original retained directory and
+matching identity/configuration while every other owner is stopped. See the
+[inbox storage contract](../internal/inbox/README.md) and
+[private protocol](../internal/control/README.md) for failure, retry, retention,
+fencing and backup semantics.

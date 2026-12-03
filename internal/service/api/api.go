@@ -73,6 +73,7 @@ import (
 
 	"github.com/kpenfound/hearsay/internal/config"
 	"github.com/kpenfound/hearsay/internal/connector/discord"
+	"github.com/kpenfound/hearsay/internal/inbox"
 	"github.com/kpenfound/hearsay/internal/l1"
 	"github.com/kpenfound/hearsay/internal/llm"
 	"github.com/kpenfound/hearsay/internal/service"
@@ -94,6 +95,8 @@ const shutdownGrace = 5 * time.Second
 
 // Deps are the dependencies the process builds and hands to Run.
 type Deps struct {
+	// Control is the authenticated private durable boundary; only connectors opens storage.
+	Control inbox.Backend
 	// Pool is the database. The caller owns it and closes it.
 	Pool *pgxpool.Pool
 	// LLM is the model tier registry; the API uses the `embed` tier alone, for
@@ -118,6 +121,14 @@ type Deps struct {
 // Run serves the API until ctx is cancelled, and returns nil when it stops that
 // way.
 func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
+	if deps.Control == nil {
+		backend, _, err := service.OpenControl(ctx, cfg, false)
+		if err != nil {
+			return err
+		}
+		deps.Control = backend
+	}
+
 	if deps.Pool == nil {
 		return errors.New("the API needs a database: pass --database-url or set HEARSAY_DATABASE_URL")
 	}

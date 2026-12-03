@@ -38,6 +38,7 @@ import (
 
 	"github.com/kpenfound/hearsay/internal/config"
 	"github.com/kpenfound/hearsay/internal/connector"
+	"github.com/kpenfound/hearsay/internal/inbox"
 	"github.com/kpenfound/hearsay/internal/l0"
 	"github.com/kpenfound/hearsay/internal/l1"
 	"github.com/kpenfound/hearsay/internal/l2"
@@ -55,6 +56,8 @@ const DefaultListen = ":8083"
 
 // Deps are what the process builds and hands to [Run].
 type Deps struct {
+	// Control is the authenticated private durable boundary; only connectors opens storage.
+	Control inbox.Backend
 	// Connectors describes optional source capabilities to the worker.
 	Connectors *connector.Registry
 	// Listener is an optional pre-bound probe listener, useful in tests.
@@ -88,6 +91,14 @@ type Deps struct {
 // queue, follows the tracker hierarchy and GitHub commands until ctx is
 // cancelled. It returns nil when it stops that way.
 func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
+	if deps.Control == nil {
+		backend, _, err := service.OpenControl(ctx, cfg, false)
+		if err != nil {
+			return err
+		}
+		deps.Control = backend
+	}
+
 	if deps.Pool == nil {
 		return errors.New("the assertion worker needs a database: pass --database-url or set HEARSAY_DATABASE_URL")
 	}

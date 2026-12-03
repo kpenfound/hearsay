@@ -33,6 +33,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/kpenfound/hearsay/internal/config"
+	"github.com/kpenfound/hearsay/internal/inbox"
 	"github.com/kpenfound/hearsay/internal/llm"
 	"github.com/kpenfound/hearsay/internal/queue"
 	"github.com/kpenfound/hearsay/internal/service"
@@ -59,6 +60,8 @@ func JobKind() queue.Kind { return queue.Kind{Name: JobKindName} }
 
 // Deps are what the process builds and hands to [Run].
 type Deps struct {
+	// Control is the authenticated private durable boundary; only connectors opens storage.
+	Control inbox.Backend
 	// Listener is an optional pre-bound probe listener, useful in tests.
 	Listener net.Listener
 	// Listen is the probe address when Listener is nil; empty uses DefaultListen.
@@ -89,6 +92,14 @@ type Deps struct {
 // dry — so the first to return stops the other, the way `hearsay all` treats
 // the four services.
 func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
+	if deps.Control == nil {
+		backend, _, err := service.OpenControl(ctx, cfg, false)
+		if err != nil {
+			return err
+		}
+		deps.Control = backend
+	}
+
 	if deps.Pool == nil {
 		return errors.New("the distiller needs a database: pass --database-url or set HEARSAY_DATABASE_URL")
 	}

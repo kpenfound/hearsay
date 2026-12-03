@@ -30,9 +30,12 @@ import (
 
 	"github.com/kpenfound/hearsay/internal/config"
 	"github.com/kpenfound/hearsay/internal/connector"
+	"github.com/kpenfound/hearsay/internal/control"
 	"github.com/kpenfound/hearsay/internal/db"
+	"github.com/kpenfound/hearsay/internal/inbox"
 	"github.com/kpenfound/hearsay/internal/l0"
 	"github.com/kpenfound/hearsay/internal/l2"
+	"github.com/kpenfound/hearsay/internal/service"
 	"github.com/kpenfound/hearsay/internal/telemetry"
 )
 
@@ -47,6 +50,10 @@ const shutdownGrace = 5 * time.Second
 
 // Deps are the dependencies the process builds and hands to [Run].
 type Deps struct {
+	// Control is the durable owner or a private client for source-sharded processes.
+	Control inbox.Backend
+	// ControlHost supplies an owner already opened by development all-mode.
+	ControlHost *control.Host
 	// Sources selects which configured connectors to host. Empty means all of
 	// them. A name that is not a configured source is a startup failure.
 	Sources []string
@@ -85,11 +92,30 @@ type Deps struct {
 func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 	ctx = telemetry.With(ctx, "hosting", Selection(deps.Sources))
 	log := telemetry.Logger(ctx)
-
 	sources, err := Select(cfg.Repo.Sources, deps.Sources)
 	if err != nil {
 		return err
 	}
+	var hostRun func(context.Context) error
+	if deps.ControlHost != nil {
+		hostRun = deps.ControlHost.Run
+	}
+	if deps.Control == nil {
+		backend, host, err := service.OpenControl(ctx, cfg, true)
+		if err != nil {
+			return err
+		}
+		deps.Control = backend
+		if host != nil {
+			defer func() {
+				if err := host.Close(); err != nil {
+					log.ErrorContext(ctx, "closing durable control", "error", err)
+				}
+			}()
+			hostRun = host.Run
+		}
+	}
+
 	sink, cursors, err := stores(deps)
 	if err != nil {
 		return err
@@ -153,6 +179,14 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 
 	var wg sync.WaitGroup
 	wg.Add(2)
+	if hostRun != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer stop()
+			fail("private control", hostRun(ctx))
+		}()
+	}
 	go func() {
 		defer wg.Done()
 

@@ -182,6 +182,9 @@ func instanceName() string {
 
 func runDistiller(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs, cfg, configPath := newFlagSet(distiller.Name, stderr)
+	if err := controlFlags(fs, cfg, false); err != nil {
+		return err
+	}
 	pumpOptions := distillFlags(fs)
 	listen := fs.String("listen", envOr("HEARSAY_DISTILLER_LISTEN", distiller.DefaultListen), "address the distiller serves /healthz and /readyz on")
 	resolveDatabase := databaseFlag(fs, cfg)
@@ -228,6 +231,9 @@ func runDistiller(ctx context.Context, args []string, stdout, stderr io.Writer) 
 
 func runAssertWorker(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs, cfg, configPath := newFlagSet(assertworker.Name, stderr)
+	if err := controlFlags(fs, cfg, false); err != nil {
+		return err
+	}
 	listen := fs.String("listen", envOr("HEARSAY_ASSERT_WORKER_LISTEN", assertworker.DefaultListen), "address the assertion worker serves /healthz and /readyz on")
 	resolveDatabase := databaseFlag(fs, cfg)
 	if err := fs.Parse(args); err != nil {
@@ -332,6 +338,9 @@ func githubToken(src connector.SourceConfig, lookup func(string) (string, bool))
 
 func runAPI(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs, cfg, configPath := newFlagSet(api.Name, stderr)
+	if err := controlFlags(fs, cfg, false); err != nil {
+		return err
+	}
 	listen := fs.String("listen", envOr("HEARSAY_API_LISTEN", api.DefaultListen),
 		"address the API serves HTTP (/v1/<call>), MCP (/mcp) and its health on")
 	tailnetName := fs.String("tailnet", os.Getenv("HEARSAY_API_TAILNET"),
@@ -458,6 +467,9 @@ const registryCloseTimeout = 30 * time.Second
 
 func runConnectors(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs, cfg, configPath := newFlagSet(connectors.Name, stderr)
+	if err := controlFlags(fs, cfg, true); err != nil {
+		return err
+	}
 	var sources sourceList
 	fs.Var(&sources, "source", "run only this configured connector; repeat the flag for several. The default is all of them.")
 	listen := listenFlag(fs)
@@ -529,6 +541,9 @@ func connectorRegistry(principals []principal.Principal, sources []connector.Sou
 
 func runAll(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs, cfg, configPath := newFlagSet("all", stderr)
+	if err := controlFlags(fs, cfg, true); err != nil {
+		return err
+	}
 	pumpOptions := distillFlags(fs)
 	resolveDatabase := databaseFlag(fs, cfg)
 	listen := listenFlag(fs)
@@ -597,18 +612,30 @@ func runAll(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 	if err != nil {
 		return err
 	}
+	backend, host, err := service.OpenControl(ctx, cfg, true)
+	if err != nil {
+		return err
+	}
+	if host != nil {
+		defer func() {
+			if err := host.Close(); err != nil {
+				telemetry.Logger(setup).ErrorContext(setup, "closing durable control", "error", err)
+			}
+		}()
+	}
+
 	return service.RunAll(ctx, map[string]service.RunFunc{
 		connectors.Name: func(ctx context.Context) error {
-			return connectors.Run(ctx, cfg, connectors.Deps{Pool: pool, Registry: connectorRegistry(cfg.Repo.Principals, cfg.Repo.Sources), Listen: *listen})
+			return connectors.Run(ctx, cfg, connectors.Deps{Control: backend, ControlHost: host, Pool: pool, Registry: connectorRegistry(cfg.Repo.Principals, cfg.Repo.Sources), Listen: *listen})
 		},
 		distiller.Name: func(ctx context.Context) error {
-			return distiller.Run(ctx, cfg, distiller.Deps{Pool: pool, LLM: registry, Judgments: judgments, Listen: *distillerListen, Pump: pump, Concurrency: distillConcurrency(cfg)})
+			return distiller.Run(ctx, cfg, distiller.Deps{Control: backend, Pool: pool, LLM: registry, Judgments: judgments, Listen: *distillerListen, Pump: pump, Concurrency: distillConcurrency(cfg)})
 		},
 		assertworker.Name: func(ctx context.Context) error {
-			return assertworker.Run(ctx, cfg, assertworker.Deps{Pool: pool, LLM: registry, Judgments: judgments, Connectors: connectorRegistry(cfg.Repo.Principals, cfg.Repo.Sources), Repos: repos, Replies: replies, Listen: *assertWorkerListen})
+			return assertworker.Run(ctx, cfg, assertworker.Deps{Control: backend, Pool: pool, LLM: registry, Judgments: judgments, Connectors: connectorRegistry(cfg.Repo.Principals, cfg.Repo.Sources), Repos: repos, Replies: replies, Listen: *assertWorkerListen})
 		},
 		api.Name: func(ctx context.Context) error {
-			return api.Run(ctx, cfg, api.Deps{Pool: pool, LLM: registry, Listen: *apiListen, Discord: apps})
+			return api.Run(ctx, cfg, api.Deps{Control: backend, Pool: pool, LLM: registry, Listen: *apiListen, Discord: apps})
 		},
 	})
 }

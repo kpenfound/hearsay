@@ -240,3 +240,19 @@ level down, where it can be tested without a process.
 
 The subcommand names are a contract with the Dagger module and the deployment
 manifests. Renaming one is a breaking change, not a tidy-up.
+
+## Private durable control
+
+`connectors` owns retained inbox storage and a separate private listener;
+`api`, `distiller` and `assert-worker` use authenticated private clients.
+`all` opens one owner and shares its interfaces in process. These services take
+`--deployment` and a private service credential through `--control-token-env`
+(default `HEARSAY_CONTROL_TOKEN`). The owner requires `--data-dir` naming an
+existing retained writable directory and `--data-retained`. Clients take
+`--control-url` and refuse a data directory. Source-sharded connectors use
+`--control-mode client`; only one connectors process may own the store.
+
+`--control-listen` defaults to loopback port 8084 and must stay separate from
+public webhooks, API routes and probes. The full flag/environment table, storage
+limits, retention and setup requirements are in
+[durable owner configuration](../../docs/config.md#durable-owner-and-private-clients).

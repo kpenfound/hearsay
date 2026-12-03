@@ -458,6 +458,23 @@ Configuration is read once, at startup: a change to it is a deploy, and every pr
 
 One Postgres with pgvector and full-text search holds all four layers. Vectors are an index on the L1 table, not a separate store. L2 is relational with recursive CTEs for hierarchy and supersession; it is small and shallow enough that a graph database is not warranted at the start, and the layering allows moving L2 alone later.
 
+Accepted asynchronous work is held in a connectors-owned bbolt inbox on retained
+local storage. Its transaction commits and syncs before returning a receipt;
+Postgres remains authoritative for every knowledge layer. Stable owner/kind/identity
+keys deduplicate producer retries, and cursor/resync changes can commit atomically
+with accepted work. Unresolved work survives restart and retention, with explicit
+refusal on capacity or storage failure.
+
+Separate API, worker and source-sharded connectors processes use authenticated
+private clients instead of opening the embedded database. The owner has one
+exclusive writer lock and a listener distinct from public routes. Messages bind
+to the deployment, configuration digest and protocol version. Durable cutoffs,
+versioned stage/completion and invalidation state, monotonic ownership fences and
+projection prepare/publish messages provide coordination storage; stage owners
+decide their business completion barriers. See
+[durable owner configuration](config.md#durable-owner-and-private-clients) for
+storage, identity, private connectivity, retention and recovery requirements.
+
 Four processes:
 
 - Connectors. One process can host multiple source instances; `--source`

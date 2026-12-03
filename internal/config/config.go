@@ -16,7 +16,8 @@ package config
 // services. Per-service sections are added under it where something genuinely
 // differs, such as worker concurrency.
 type Config struct {
-	Log Log
+	Log     Log
+	Control Control
 	// Database is the Postgres connection. It is a process setting
 	// rather than part of the configuration repository: the repository is
 	// checked in, and a connection URL carries a password.
@@ -48,6 +49,7 @@ type Log struct {
 // Default returns the configuration a process uses when nothing is set.
 func Default() Config {
 	return Config{
-		Log: Log{Level: "info", Format: "auto"},
+		Log:     Log{Level: "info", Format: "auto"},
+		Control: DefaultControl(),
 	}
 }

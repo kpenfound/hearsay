@@ -56,3 +56,12 @@ first *error*, and reports every error.
 
 Each subpackage describes its responsibility in its package comment. The
 distiller also has a README for segmentation and outcome rules.
+
+`OpenControl` builds the connectors-owned durable host or an authenticated private
+client. Only connectors opens the retained directory. Its run loop owns the
+private listener alongside the public source runtime; cancellation stops both
+before releasing storage. Other service dependency structs carry the same
+`inbox.Backend` interface, and development all-mode supplies one owner to all
+four. Direct callers injecting their dependencies may leave control mode empty;
+the CLI always selects an owner or client role. The private boundary and retained
+storage requirements are in [the control package](../control/README.md).

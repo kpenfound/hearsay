@@ -61,10 +61,14 @@ func (r *e2eRun) startAll(dir string, probes ...string) (stop func(), distillerA
 	t := r.t
 	t.Helper()
 	distillerAddr, assertAddr = freeAddr(t), freeAddr(t)
+	dataDir := t.TempDir()
+	t.Setenv("HEARSAY_CONTROL_TOKEN", "e2e-private-service-credential-32bytes")
+	controlAddr := freeAddr(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() {
 		done <- run(ctx, []string{"all", "--config", dir, "--listen", r.hooks, "--api-listen", r.apiAddr,
+			"--data-dir", dataDir, "--data-retained", "--deployment", "e2e", "--control-listen", controlAddr,
 			"--distiller-listen", distillerAddr, "--assert-worker-listen", assertAddr, "--log-format", "json"}, io.Discard, r.stderr)
 	}()
 	stopped := false
