@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/kpenfound/hearsay/internal/config"
+	"github.com/kpenfound/hearsay/internal/db"
 	"github.com/kpenfound/hearsay/internal/principal"
 	"github.com/kpenfound/hearsay/internal/queue"
 )
@@ -84,7 +85,7 @@ func Operate(ctx context.Context, pool *pgxpool.Pool, repo config.Repo, req Oper
 		return Operation{}, err
 	}
 	var op Operation
-	err = pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+	err = db.InTransaction(ctx, pool, func(tx pgx.Tx) error {
 		if op, err = New(tx).operate(ctx, scope, req); err != nil {
 			return err
 		}

@@ -10,9 +10,22 @@ import (
 
 func validate(tx *bolt.Tx) error {
 	invalid := func() error { return fmt.Errorf("inconsistent durable inbox: %w", ErrStorage) }
-	for _, key := range []string{"sequence", "pending", "fence"} {
+	for _, key := range []string{"sequence", "pending", "fence", "handoff"} {
 		v := tx.Bucket([]byte("meta")).Get([]byte(key))
 		if v != nil && len(v) != 8 {
+			return invalid()
+		}
+	}
+	ledger, err := loadCommits(tx)
+	if err != nil {
+		return err
+	}
+	if number(tx, "handoff") > 1 {
+		return invalid()
+	}
+	for id, entry := range ledger.Entries {
+		p := entry.Permit
+		if id != p.ID || !validKey(id) || p.Deployment != string(tx.Bucket([]byte("meta")).Get([]byte("deployment"))) || p.Fence != number(tx, "fence") || p.Epoch != ledger.Epoch || !validKey(p.Participant) || !validKey(p.AssignmentID) || p.AssignmentVersion == 0 {
 			return invalid()
 		}
 	}

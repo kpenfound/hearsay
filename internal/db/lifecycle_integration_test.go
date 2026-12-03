@@ -108,7 +108,7 @@ func TestOperationReasonsAndDedicatedConnections(t *testing.T) {
 	if activity.Snapshot().Reasons[db.Startup].Queries == 0 {
 		t.Fatal("startup validation is not accounted")
 	}
-	for _, reason := range []db.WakeReason{db.Ingestion, db.Distillation, db.Assertion, db.Housekeeping, db.Projection, db.Demand, db.Diagnostic} {
+	for _, reason := range []db.WakeReason{db.Ingestion, db.Distillation, db.Assertion, db.Housekeeping, db.Projection, db.Demand, db.Diagnostic, db.OwnershipRecovery} {
 		t.Run(string(reason), func(t *testing.T) {
 			before := activity.Snapshot()
 			ctx := db.WithWake(t.Context(), reason)
@@ -122,6 +122,19 @@ func TestOperationReasonsAndDedicatedConnections(t *testing.T) {
 			}
 		})
 	}
+	t.Run("ownership recovery", func(t *testing.T) {
+		before := activity.Snapshot()
+		ctx := db.WithWake(t.Context(), db.Ingestion)
+		if err := db.CommitBarrier(pool)(ctx, dbtest.UniqueID(), func() error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+		after := activity.Snapshot()
+		if after.Reasons[db.OwnershipRecovery].Queries <= before.Reasons[db.OwnershipRecovery].Queries ||
+			after.Reasons[db.Ingestion] != before.Reasons[db.Ingestion] ||
+			after.Reasons[db.Demand] != before.Reasons[db.Demand] {
+			t.Fatalf("ownership recovery activity misclassified: before=%+v after=%+v", before, after)
+		}
+	})
 	ctx := db.WithWake(t.Context(), db.Distillation)
 	conn, err := pgx.ConnectConfig(ctx, pool.Config().ConnConfig.Copy())
 	if err != nil {

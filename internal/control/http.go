@@ -42,6 +42,8 @@ type ServerOptions struct {
 }
 
 type request struct {
+	Commit    inbox.CommitRequest  `json:"commit,omitempty"`
+	Permit    inbox.CommitPermit   `json:"permit,omitempty"`
 	Operation string               `json:"operation"`
 	Append    inbox.AppendRequest  `json:"append,omitempty"`
 	Batch     inbox.Batch          `json:"batch,omitempty"`
@@ -182,6 +184,12 @@ func dispatch(ctx context.Context, b inbox.Backend, r request) (any, error) {
 		return b.LoadState(ctx, r.Namespace, r.Key)
 	case "wait":
 		return b.WaitState(ctx, r.Namespace, r.Key, r.After)
+	case "commit_reserve":
+		return b.ReserveCommit(ctx, r.Commit)
+	case "commit_validate":
+		return nil, b.ValidateCommit(ctx, r.Permit)
+	case "commit_release":
+		return nil, b.ReleaseCommit(ctx, r.Permit)
 	case "fence":
 		return b.AcquireFence(ctx, r.Key)
 	case "prune":
@@ -206,6 +214,7 @@ func writeError(w http.ResponseWriter, err error) {
 		{inbox.ErrNotFound, "not_found", http.StatusNotFound},
 		{inbox.ErrExpired, "expired", http.StatusGone},
 		{inbox.ErrConflict, "conflict", http.StatusConflict},
+		{inbox.ErrRecovery, "recovery", http.StatusServiceUnavailable},
 		{inbox.ErrFenced, "fenced", http.StatusConflict},
 		{inbox.ErrCapacity, "capacity", http.StatusTooManyRequests},
 		{context.Canceled, "canceled", http.StatusRequestTimeout},
@@ -269,7 +278,7 @@ func (c *Client) call(ctx context.Context, req request, out any) error {
 		codes := map[string]error{
 			"unauthorized": ErrUnauthorized, "mismatch": ErrMismatch, "invalid": inbox.ErrInvalid,
 			"not_found": inbox.ErrNotFound, "expired": inbox.ErrExpired, "conflict": inbox.ErrConflict,
-			"fenced": inbox.ErrFenced, "capacity": inbox.ErrCapacity, "storage": inbox.ErrStorage,
+			"recovery": inbox.ErrRecovery, "fenced": inbox.ErrFenced, "capacity": inbox.ErrCapacity, "storage": inbox.ErrStorage,
 			"canceled": context.Canceled, "deadline": context.DeadlineExceeded,
 		}
 		e, ok := codes[result.Error]

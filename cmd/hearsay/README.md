@@ -11,6 +11,7 @@ The one binary Hearsay ships. Each process is a subcommand of it.
 | `hearsay all` | All four in one process. Local development only. |
 | `hearsay init [--github-repo owner/name]... [--discord-guild id --discord-channel id...] [--slack-workspace id --slack-channel id...] [--drive-folder id]... [--force]` | Write a new team's single-file `hearsay.yaml` and a mode-0600 env file for its secrets. Prompts on a terminal; every prompt has a flag. No database. |
 | `hearsay config validate [path]` | Check a configuration repository. Prints every problem, with file and line. |
+| `hearsay window-status` | Read local processing progress, cutoff, backlog, failure, overrun and completed generation age through private control. No database connection. |
 | `hearsay migrate up\|status\|up-to <n>\|down` | Schema migrations, then exit. `down` refuses without `--i-know`. |
 | `hearsay l0 list\|get <id>\|count\|tail` | Inspect the L0 event store. Read-only. |
 | `hearsay identities list [--json\|--yaml]` | List unresolved source identities and suggest principal mappings. Read-only. |
@@ -265,3 +266,12 @@ with content-free connection/operation counters; database or schema failure exit
 with an error. This is an operator diagnostic, not a readiness command. Deployed
 services validate the schema at startup and never migrate it; run `hearsay migrate
 up` separately before rollout. Development `all` remains the migration exception.
+
+`hearsay window-status --config ./config --deployment <deployment> --control-url http://<private-owner>:8084` prints JSON through the authenticated private
+boundary. Supply the same private credential environment and loaded configuration
+as the services. Durations are nanoseconds; completion timestamps are UTC.
+The owner runs the common schedule at :00, :15, :30 and :45 each hour.
+An active or failed window retains its cutoff until completion; status exposes
+its stage, retry time and overrun. The most recent completed generation can be
+older than 15 minutes. Status does not query Postgres or diagnose its current
+reachability.

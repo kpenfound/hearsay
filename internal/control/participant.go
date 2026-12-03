@@ -13,7 +13,7 @@ import (
 
 // Stage state namespaces are shared by the coordinator and participants.
 const (
-	Assignments = "stage_assignments"
+	Assignments = inbox.AssignmentNamespace
 	Completions = "stage_completions"
 	executions  = "stage_executions"
 )
@@ -123,6 +123,9 @@ func RunParticipant(ctx context.Context, backend inbox.Backend, participant stri
 			return err
 		}
 		if _, err := backend.Accept(ctx, inbox.Batch{Fence: a.Fence, Changes: []inbox.Change{guard, report, release}}); err != nil {
+			if errors.Is(err, inbox.ErrFenced) || errors.Is(err, inbox.ErrConflict) {
+				continue
+			}
 			return fmt.Errorf("reporting %s stage: %w", participant, err)
 		}
 		after = current.Version + 1
@@ -186,7 +189,7 @@ func checkAssignment(ctx context.Context, backend inbox.Backend, assignment Vers
 	if err != nil {
 		return err
 	}
-	if stats.Fence != assignment.Value.Fence {
+	if stats.Fence != assignment.Value.Fence || stats.Handoff {
 		return inbox.ErrFenced
 	}
 	return ctx.Err()
@@ -200,7 +203,8 @@ type admission struct {
 }
 
 // Check verifies an admitted context against the durable assignment and ownership
-// fence before business IO or commit. Unadmitted synchronous callers retain
+// fence before business IO. Authoritative commits use durable reservations.
+// Unadmitted synchronous callers retain
 // their ordinary context cancellation semantics.
 func Check(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {

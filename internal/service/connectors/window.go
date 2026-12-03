@@ -1,0 +1,63 @@
+package connectors
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/kpenfound/hearsay/internal/config"
+	"github.com/kpenfound/hearsay/internal/connector/ingress"
+	"github.com/kpenfound/hearsay/internal/control"
+	"github.com/kpenfound/hearsay/internal/service"
+	"github.com/kpenfound/hearsay/internal/window"
+)
+
+func windowRunners(ctx context.Context, cfg *config.Config, deps *Deps, owner bool) error {
+	if cfg.Control.Mode == "" {
+		return nil
+	}
+	if deps.RunSources == nil {
+		names := slices.Clone(deps.Sources)
+		if len(names) == 0 {
+			for _, source := range cfg.Repo.Sources {
+				names = append(names, source.ID)
+			}
+		}
+		slices.Sort(names)
+		sum := sha256.Sum256([]byte(strings.Join(names, "\x00")))
+		name := fmt.Sprintf("sources-%x", sum[:16])
+		if err := control.Register(ctx, deps.Control, control.Participant{Name: name, Stage: control.Sources}); err != nil {
+			return err
+		}
+		deps.RunSources = func(ctx context.Context, run func(context.Context, uint64) error) error {
+			return control.RunParticipant(ctx, deps.Control, name, []control.Stage{control.Sources},
+				func(ctx context.Context, a control.Assignment) (control.StageResult, error) {
+					err := run(ctx, a.Fence)
+					return control.StageResult{Complete: err == nil}, err
+				})
+		}
+	}
+	if owner && deps.RunIngestion == nil {
+		coordinator := window.Coordinator{Backend: deps.Control, Clock: deps.WindowClock}
+		deps.RunIngestion = func(ctx context.Context, drainer *ingress.Drainer) error {
+			return service.RunAll(ctx, map[string]service.RunFunc{
+				"coordinator": coordinator.Run,
+				"ingress": func(ctx context.Context) error {
+					return control.RunParticipant(ctx, deps.Control, "ingress", []control.Stage{control.Ingest},
+						func(ctx context.Context, a control.Assignment) (control.StageResult, error) {
+							result, err := drainer.DrainThrough(ctx, a.Cutoff, a.Fence)
+							evidence, encodeErr := json.Marshal(result)
+							if encodeErr != nil {
+								return control.StageResult{}, fmt.Errorf("encoding ingestion barrier: %w", encodeErr)
+							}
+							return control.StageResult{Complete: err == nil && result.Complete(), Evidence: evidence}, err
+						})
+				},
+			})
+		}
+	}
+	return nil
+}

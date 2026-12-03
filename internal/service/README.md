@@ -97,7 +97,10 @@ valid post rather than writing directly to Postgres.
 
 The connectors `RunIngestion` dependency lets the coordinator admit a bounded
 `ingress.Drainer` over the hosted source replay handlers and Postgres writer.
-With no participant supplied, the service admits no replay itself. Admission and
+The durable owner supplies this participant by default through `internal/window`.
+It uses the common 15-minute schedule; private clients run registered source
+participants and wait for admission. Direct dependency-injected callers with an
+empty control mode supply their own admission when needed. Admission and
 replay guard dependencies fence security-sensitive changes through local commit
 and replay completion. Scheduling, source checkpoints and other service stages
 have their own owners.

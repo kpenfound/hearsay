@@ -38,6 +38,7 @@ import (
 	"github.com/kpenfound/hearsay/internal/tailnet"
 	"github.com/kpenfound/hearsay/internal/telemetry"
 	"github.com/kpenfound/hearsay/internal/version"
+	"github.com/kpenfound/hearsay/internal/window"
 )
 
 type command struct {
@@ -57,6 +58,7 @@ func commands() []command {
 		{"init", "[--github-repo owner/name]... [--discord-guild id --discord-channel id...] [--drive-folder id]... [--force]", "Write a new team's hearsay.yaml and the env file for its secrets.", runInit},
 		{"config", "validate [path]", "Check a configuration repository and say what is wrong with it.", runConfig},
 		{"diagnose", "database [--timeout duration]", "Intentionally connect to Postgres and validate its schema.", runDiagnose},
+		{"window-status", "", "Read processing progress and backlog through private control without Postgres.", runWindowStatus},
 		{"migrate", "up|status|up-to <n>|down", "Apply schema migrations and exit.", runMigrate},
 		{"l0", "list|get <id>|count|tail", "Inspect the L0 event store.", runL0},
 		{"identities", "list [--json|--yaml]", "List unmapped and ambiguous source identities.", runIdentities},
@@ -541,6 +543,10 @@ func connectorRegistry(principals []principal.Principal, sources []connector.Sou
 }
 
 func runAll(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	return runAllWithClock(ctx, args, stdout, stderr, nil)
+}
+
+func runAllWithClock(ctx context.Context, args []string, stdout, stderr io.Writer, clock window.Clock) error {
 	fs, cfg, configPath := newFlagSet("all", stderr)
 	if err := controlFlags(fs, cfg, true); err != nil {
 		return err
@@ -627,7 +633,7 @@ func runAll(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 
 	return service.RunAll(ctx, map[string]service.RunFunc{
 		connectors.Name: func(ctx context.Context) error {
-			return connectors.Run(ctx, cfg, connectors.Deps{Control: backend, ControlHost: host, Pool: pool, Registry: connectorRegistry(cfg.Repo.Principals, cfg.Repo.Sources), Listen: *listen})
+			return connectors.Run(ctx, cfg, connectors.Deps{Control: backend, ControlHost: host, WindowClock: clock, Pool: pool, Registry: connectorRegistry(cfg.Repo.Principals, cfg.Repo.Sources), Listen: *listen})
 		},
 		distiller.Name: func(ctx context.Context) error {
 			return distiller.Run(ctx, cfg, distiller.Deps{Control: backend, Pool: pool, LLM: registry, Judgments: judgments, Listen: *distillerListen, Pump: pump, Concurrency: distillConcurrency(cfg)})

@@ -15,8 +15,12 @@ var (
 	ErrConflict = errors.New("identity or state version conflict")
 	ErrFenced   = errors.New("ownership fence rejected")
 	ErrInvalid  = errors.New("invalid inbox request")
+	ErrRecovery = errors.New("ownership handoff requires commit recovery")
 	ErrStorage  = errors.New("inbox storage unavailable")
 )
+
+// AssignmentNamespace identifies versioned stage admissions protected by commit handoff.
+const AssignmentNamespace = "stage_assignments"
 
 // Status is a durable replay outcome.
 type Status string
@@ -98,12 +102,14 @@ type OutcomeRequest struct {
 
 // Stats exposes backlog and bounded logical storage usage without payloads.
 type Stats struct {
-	Sequence  uint64    `json:"sequence"`
-	Pending   int       `json:"pending"`
-	Retryable int       `json:"retryable"`
-	Oldest    time.Time `json:"oldest,omitempty"`
-	Bytes     int64     `json:"bytes"`
-	Fence     uint64    `json:"fence"`
+	Handoff      bool      `json:"handoff"`
+	Reservations int       `json:"reservations"`
+	Sequence     uint64    `json:"sequence"`
+	Pending      int       `json:"pending"`
+	Retryable    int       `json:"retryable"`
+	Oldest       time.Time `json:"oldest,omitempty"`
+	Bytes        int64     `json:"bytes"`
+	Fence        uint64    `json:"fence"`
 }
 
 // Backend is shared by the owner and authenticated separate-process clients.
@@ -116,7 +122,29 @@ type Backend interface {
 	LookupReceipt(context.Context, string, string) (Record, error)
 	LoadState(context.Context, string, string) (State, error)
 	WaitState(context.Context, string, string, uint64) (State, error)
+	ReserveCommit(context.Context, CommitRequest) (CommitPermit, error)
+	ValidateCommit(context.Context, CommitPermit) error
+	ReleaseCommit(context.Context, CommitPermit) error
 	AcquireFence(context.Context, string) (uint64, error)
 	Prune(context.Context, time.Time) (int, error)
 	Stats(context.Context) (Stats, error)
 }
+
+// CommitRequest identifies one outer transaction under a live assignment.
+type CommitRequest struct {
+	ID                string `json:"id"`
+	Fence             uint64 `json:"fence"`
+	Participant       string `json:"participant"`
+	AssignmentID      string `json:"assignment_id"`
+	AssignmentVersion uint64 `json:"assignment_version"`
+}
+
+// CommitPermit binds a durable reservation to a deployment and handoff epoch.
+type CommitPermit struct {
+	CommitRequest
+	Deployment string `json:"deployment"`
+	Epoch      uint64 `json:"epoch"`
+}
+
+// CommitBarrier holds authoritative commit exclusion while transition persists ownership.
+type CommitBarrier func(ctx context.Context, deployment string, transition func() error) error

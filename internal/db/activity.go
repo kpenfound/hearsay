@@ -16,14 +16,15 @@ type WakeReason string
 
 // Wake reasons distinguish validation, admitted stages and intentional demand.
 const (
-	Startup      WakeReason = "startup"
-	Ingestion    WakeReason = "ingestion"
-	Distillation WakeReason = "distillation"
-	Assertion    WakeReason = "assertion"
-	Housekeeping WakeReason = "housekeeping"
-	Projection   WakeReason = "projection"
-	Demand       WakeReason = "demand"
-	Diagnostic   WakeReason = "diagnostic"
+	Startup           WakeReason = "startup"
+	Ingestion         WakeReason = "ingestion"
+	Distillation      WakeReason = "distillation"
+	Assertion         WakeReason = "assertion"
+	Housekeeping      WakeReason = "housekeeping"
+	Projection        WakeReason = "projection"
+	Demand            WakeReason = "demand"
+	Diagnostic        WakeReason = "diagnostic"
+	OwnershipRecovery WakeReason = "ownership_commit_recovery"
 )
 
 type reasonKey struct{}
@@ -37,7 +38,7 @@ func WithWake(ctx context.Context, reason WakeReason) context.Context {
 func wake(ctx context.Context) WakeReason {
 	reason, _ := ctx.Value(reasonKey{}).(WakeReason)
 	switch reason {
-	case Startup, Ingestion, Distillation, Assertion, Housekeeping, Projection, Diagnostic:
+	case Startup, Ingestion, Distillation, Assertion, Housekeeping, Projection, Diagnostic, OwnershipRecovery:
 		return reason
 	default:
 		return Demand

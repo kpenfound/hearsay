@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/kpenfound/hearsay/internal/control"
+	"github.com/kpenfound/hearsay/internal/db"
 )
 
 type activeJobKey struct{}
@@ -20,7 +21,7 @@ func InJobTransaction(ctx context.Context, pool *pgxpool.Pool, fn func(pgx.Tx) e
 	if err := control.Check(ctx); err != nil {
 		return err
 	}
-	return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+	return db.InTransaction(ctx, pool, func(tx pgx.Tx) error {
 		job, active := ctx.Value(activeJobKey{}).(Job)
 		if active {
 			var id int64

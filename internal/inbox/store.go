@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -40,6 +41,8 @@ type Options struct {
 // Store owns an exclusively locked bbolt file. Close waits for all active operations.
 type Store struct {
 	mu      sync.RWMutex
+	handoff chan struct{}
+	barrier CommitBarrier
 	db      *bolt.DB
 	opts    Options
 	failed  error
@@ -91,7 +94,7 @@ func Open(ctx context.Context, opts Options) (_ *Store, err error) {
 		return nil, storage("opening inbox (one writer required)", err)
 	}
 	opened = db
-	s := &Store{db: db, opts: opts, changed: make(chan struct{})}
+	s := &Store{db: db, opts: opts, changed: make(chan struct{}), handoff: make(chan struct{}, 1)}
 	if err = db.View(func(tx *bolt.Tx) error {
 		var found error
 		for e := range tx.Check() {
@@ -193,7 +196,7 @@ func (s *Store) write(ctx context.Context, fence uint64, fn func(*bolt.Tx) error
 		return s.failed
 	}
 	err := s.db.Update(func(tx *bolt.Tx) error {
-		if fence != 0 && number(tx, "fence") != fence {
+		if fence != 0 && (number(tx, "fence") != fence || number(tx, "handoff") != 0) {
 			return ErrFenced
 		}
 		before, err := usage(tx)
@@ -214,7 +217,7 @@ func (s *Store) write(ctx context.Context, fence uint64, fn func(*bolt.Tx) error
 	})
 	if err != nil {
 		if errors.Is(err, ErrCapacity) || errors.Is(err, ErrConflict) || errors.Is(err, ErrInvalid) ||
-			errors.Is(err, ErrNotFound) || errors.Is(err, ErrExpired) || errors.Is(err, ErrFenced) ||
+			errors.Is(err, ErrRecovery) || errors.Is(err, ErrNotFound) || errors.Is(err, ErrExpired) || errors.Is(err, ErrFenced) ||
 			errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return fmt.Errorf("committing inbox: %w", err)
 		}
@@ -312,46 +315,75 @@ func (s *Store) Append(ctx context.Context, a AppendRequest) (Receipt, error) {
 
 // Accept atomically commits records and compare-and-swap checkpoint changes.
 func (s *Store) Accept(ctx context.Context, batch Batch) (BatchResult, error) {
-	out := BatchResult{Receipts: []Receipt{}, Versions: []uint64{}}
-	if len(batch.Appends)+len(batch.Changes) == 0 || len(batch.Appends) > 128 || len(batch.Changes) > 128 {
-		return BatchResult{}, ErrInvalid
+	var out BatchResult
+	apply := func(tx *bolt.Tx) error {
+		var err error
+		out, err = s.accept(tx, batch)
+		return err
 	}
-	err := s.write(ctx, batch.Fence, func(tx *bolt.Tx) error {
-		for _, a := range batch.Appends {
-			r, err := s.append(tx, a)
-			if err != nil {
-				return err
+	var err error
+	if slices.ContainsFunc(batch.Changes, func(c Change) bool { return c.Namespace == AssignmentNamespace }) {
+		err = s.transition(ctx, func(tx *bolt.Tx) (bool, error) {
+			if batch.Fence != 0 && number(tx, "fence") != batch.Fence {
+				return false, ErrFenced
 			}
-			out.Receipts = append(out.Receipts, r)
-		}
-		for _, c := range batch.Changes {
-			if !validKey(c.Namespace) || !validKey(c.Key) || len(c.Data) > s.opts.MaxPayload {
-				return ErrInvalid
-			}
-			b := tx.Bucket([]byte("state"))
-			key := joined(c.Namespace, c.Key)
-			var current State
-			if v := b.Get(key); v != nil {
-				if err := decode(v, &current); err != nil {
-					return err
+			for _, c := range batch.Changes {
+				var current State
+				if v := tx.Bucket([]byte("state")).Get(joined(c.Namespace, c.Key)); v != nil {
+					if err := decode(v, &current); err != nil {
+						return false, err
+					}
+				}
+				if current.Version != c.Expected {
+					return false, ErrConflict
 				}
 			}
-			if current.Version != c.Expected {
-				return ErrConflict
-			}
-			if current.Version == ^uint64(0) {
-				return ErrCapacity
-			}
-			current = State{Version: current.Version + 1, Data: c.Data}
-			if err := putJSON(b, key, current); err != nil {
-				return err
-			}
-			out.Versions = append(out.Versions, current.Version)
-		}
-		return nil
-	})
+			return true, nil
+		}, apply)
+	} else {
+		err = s.write(ctx, batch.Fence, apply)
+	}
 	if err != nil {
 		return BatchResult{}, err
+	}
+	return out, nil
+}
+
+func (s *Store) accept(tx *bolt.Tx, batch Batch) (BatchResult, error) {
+	out := BatchResult{Receipts: []Receipt{}, Versions: []uint64{}}
+	if len(batch.Appends)+len(batch.Changes) == 0 || len(batch.Appends) > 128 || len(batch.Changes) > 128 {
+		return out, ErrInvalid
+	}
+	for _, a := range batch.Appends {
+		r, err := s.append(tx, a)
+		if err != nil {
+			return out, err
+		}
+		out.Receipts = append(out.Receipts, r)
+	}
+	for _, c := range batch.Changes {
+		if !validKey(c.Namespace) || !validKey(c.Key) || len(c.Data) > s.opts.MaxPayload {
+			return out, ErrInvalid
+		}
+		b := tx.Bucket([]byte("state"))
+		key := joined(c.Namespace, c.Key)
+		var current State
+		if v := b.Get(key); v != nil {
+			if err := decode(v, &current); err != nil {
+				return out, err
+			}
+		}
+		if current.Version != c.Expected {
+			return out, ErrConflict
+		}
+		if current.Version == ^uint64(0) {
+			return out, ErrCapacity
+		}
+		current = State{Version: current.Version + 1, Data: c.Data}
+		if err := putJSON(b, key, current); err != nil {
+			return out, err
+		}
+		out.Versions = append(out.Versions, current.Version)
 	}
 	return out, nil
 }
@@ -549,7 +581,17 @@ func (s *Store) AcquireFence(ctx context.Context, acquisition string) (uint64, e
 		return 0, ErrInvalid
 	}
 	var token uint64
-	err := s.write(ctx, 0, func(tx *bolt.Tx) error {
+	err := s.transition(ctx, func(tx *bolt.Tx) (bool, error) {
+		v := tx.Bucket([]byte("fences")).Get([]byte(acquisition))
+		if v != nil {
+			token = binary.BigEndian.Uint64(v)
+			if token != number(tx, "fence") {
+				return false, ErrFenced
+			}
+			return false, nil
+		}
+		return true, nil
+	}, func(tx *bolt.Tx) error {
 		b := tx.Bucket([]byte("fences"))
 		if v := b.Get([]byte(acquisition)); v != nil {
 			token = binary.BigEndian.Uint64(v)
@@ -618,8 +660,13 @@ func (s *Store) Prune(ctx context.Context, now time.Time) (int, error) {
 func (s *Store) Stats(ctx context.Context) (Stats, error) {
 	var out Stats
 	err := s.read(ctx, func(tx *bolt.Tx) error {
+		out.Handoff = number(tx, "handoff") != 0
+		ledger, err := loadCommits(tx)
+		if err != nil {
+			return err
+		}
+		out.Reservations = ledger.active()
 		out.Sequence, out.Pending, out.Fence = number(tx, "sequence"), int(number(tx, "pending")), number(tx, "fence")
-		var err error
 		out.Bytes, err = usage(tx)
 		if err != nil {
 			return err

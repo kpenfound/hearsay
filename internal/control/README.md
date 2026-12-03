@@ -10,7 +10,7 @@ waits for it to finish, then calls `Close` to release the file lock.
 
 Requests are POSTs to `/private/v1`. They require a bearer credential of at least
 32 bytes and matching `X-Hearsay-Protocol`, `X-Hearsay-Deployment` and
-`X-Hearsay-Config` headers. Version 1 refuses incompatible peers before dispatch.
+`X-Hearsay-Config` headers. Version 2 refuses incompatible peers before dispatch.
 Each request is bounded to at most 16 MiB; individual inbox payload/state limits
 also apply. Requests and state waits have a 30-second server deadline. An idle
 client may reconnect and wait after its last observed version; all messages are
@@ -74,7 +74,8 @@ A participant takes an exclusive durable execution lease before running its
 handler. Replicas wait for its release or expiry. Handlers inherit the assignment
 deadline and join all owned work before returning. While work is active, checks
 against the private boundary cancel it on revocation, fence change or lost contact.
-`Check` also verifies admission at business IO and transaction commit boundaries.
+`Check` verifies admission at business IO. Authoritative commits use the durable
+reservation and lock protocol below.
 There is no Postgres activity in the wait for an assignment.
 
 Completion includes committed business evidence and, for deferred work, `RetryAt`.
@@ -85,3 +86,88 @@ by reading the durable completion on restart. Uncertain execution acquisition or
 an interrupted process can hold its lease until expiry, after which an admitted
 recovery resumes idempotent business work. Recovery uses a new assignment ID for
 deferred work and preserves the window and cutoff according to coordinator policy.
+
+## Prepare and publish projections
+
+`Register` durably adds a required named stage participant, with at most 64
+registrations. A registration survives disconnects and restarts; absence does
+not establish success. Sources and ordinary stages are captured at window
+admission. Projection registrations are checked again before publication.
+`RunProjection` registers a participant and runs bounded `projection` assignments.
+A participant can also register explicitly and use `RunParticipant` when its
+process serves several stages. Names share the assignment namespace and must
+identify the same process role across stages.
+
+`Assignment.Generation` identifies the disposable generation being prepared.
+Preparation must retain the previous completed data and report success only
+when all its bounded work succeeds. Consumers observe or wait on
+`Generations/Current` for a `PublishGeneration` marker before exposing prepared
+data. Marker and completed coordinator progress commit together under the current
+fence. A registry compare-and-swap protects concurrent registration. Lost local
+preparation requires a safe miss or refusal, never exposure of partial data.
+Authorization and deletion guards remain separate requirements for every read
+and preparation.
+
+A participant whose completion is fenced or revoked keeps waiting for recovery
+admission. Its old business work is already joined. Its durable execution lease
+still excludes replacement execution until expiry if release could not commit.
+
+## Exclude authoritative commits during handoff
+
+`ReserveCommit`, `ValidateCommit` and `ReleaseCommit` are authenticated service
+operations shared by private clients and the in-process owner. A reservation
+records a stable transaction ID, deployment, fence, assignment ID/version and
+handoff epoch before any transaction can become eligible to commit. Retry an
+uncertain reserve with the same request; an identical retry returns the same
+permit. Validation is read-only and repeatable. Release is idempotent and marks
+a known finished transaction; a finished permit cannot be used again.
+
+`db.Begin` and `db.InTransaction` own the outer PostgreSQL transaction. They take
+the deployment's shared transaction advisory lock before business locks, then
+validate the durable permit under that lock. They revalidate immediately before
+COMMIT and retain the lock through the actual outer COMMIT/ROLLBACK. Savepoints
+run inside that boundary. A COMMIT error or unconfirmed rollback retains the
+reservation. Failure or loss of a private response never establishes rollback.
+Cancellation and execution-lease expiry cannot erase outstanding reservations.
+
+All `AcquireFence` calls and every version change in `stage_assignments`,
+including completion's assignment guard, use the same owner-side handoff. The
+owner serializes handoffs and atomically checks outstanding reservations while
+closing admission. With no outstanding reservations and no incomplete handoff,
+the change stays entirely local. Otherwise it durably records a closed gate,
+releases the local store transaction, and obtains the matching exclusive
+PostgreSQL transaction lock. Only while holding that exclusion can it atomically
+apply the ownership/assignment change, advance the handoff epoch, retire old
+reservations and reopen admission. An already eligible transaction may finish
+before replacement becomes effective. A transaction delayed before its shared
+lock fails validation after the epoch or assignment changes.
+
+The lock order is owner handoff serialization, short local gate transaction,
+PostgreSQL exclusive lock, short local transition transaction. Participants take
+a short local reservation transaction, PostgreSQL shared lock, then short local
+validation/release transactions. Neither path holds a local store transaction
+or mutex while waiting on PostgreSQL or private transport. Participants do not
+need the handoff serialization lock to validate, roll back or release.
+
+The closed gate and reservation ledger survive retained-storage reopen. An
+interrupted handoff leaves its proposed mutation unapplied; the next acquisition
+or assignment retry rechecks the current durable versions and resumes exclusion
+before committing a replacement. Even if a late release resolves the last
+reservation, an incomplete gate requires the exclusive barrier. PostgreSQL or
+private-control unavailability and storage failures refuse progress. `Stats`
+reports `handoff` and outstanding `reservations`; window status reports
+`ownership_commit_recovery` while the gate is closed. Recovery logs the wake
+reason `ownership_commit_recovery`, releases its transaction afterward, and has
+no periodic database cleanup or leader-election loop.
+
+The connectors runtime installs `db.CommitBarrier` on its local store before
+serving or starting the coordinator. A store without a barrier refuses a handoff
+that needs authoritative recovery with `ErrRecovery`. Known finished identities
+remain charged to the local storage budget until the next ownership/assignment
+transition; unresolved identities never expire. Ownership fencing is independent
+of authorization/deletion scope fencing and does not replace those guards.
+
+All service binaries in a deployment use protocol version 2. Drain and stop old
+participants before changing the owner or protocol version, then start matching
+clients. An incompatible client is refused before dispatch; a rolling mixture of
+commit protocols is unsupported.

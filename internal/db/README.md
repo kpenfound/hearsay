@@ -48,8 +48,9 @@ closes it before returning idle; pool expiry cannot close a dedicated socket.
 `PoolConfig` attaches `Activity` to pgx and the dialed sockets. Copies of a pool's
 connection configuration share accounting, including dedicated connections.
 `WithWake` labels startup, ingestion, distillation, assertion, housekeeping,
-projection, demand and diagnostic work. Unlabeled/unknown reasons count as demand,
-so unclassified work is visible. Snapshot deltas expose connection attempts,
+projection, demand, diagnostic and ownership commit recovery work.
+Unlabeled/unknown reasons count as demand, so unclassified work is visible.
+Snapshot deltas expose connection attempts,
 acquisitions, statements, batches, copies, prepares and raw socket writes/bytes,
 including pgconn operations that bypass the query tracer. Close protocol writes
 are included; begin a quiet measurement after every connection has closed.
@@ -61,3 +62,14 @@ for controlled test instrumentation.
 its schema. Failure returns a command error; success prints safe accounting JSON.
 It performs no migrations. Run it deliberately rather than wiring it into a
 routine probe.
+
+`Begin` and `InTransaction` fence admitted authoritative writes through the actual
+outer transaction boundary. A durable private reservation precedes the
+deployment-scoped shared PostgreSQL transaction lock; admission is validated
+after locking and before COMMIT. A known finished transaction releases its
+reservation. An ambiguous COMMIT keeps it for exclusive handoff recovery.
+`CommitBarrier` holds the matching exclusive lock through the durable owner
+transition, using a connection only for required recovery. Direct synchronous
+contexts retain ordinary transaction behavior. See the
+[control contract](../control/README.md#exclude-authoritative-commits-during-handoff)
+for lock order, private response loss and retained-storage recovery.

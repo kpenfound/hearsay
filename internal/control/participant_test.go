@@ -163,6 +163,7 @@ func TestParticipantStopsOwnedWorkBeforeReporting(t *testing.T) {
 				}
 				cancel()
 			}
+			cancel()
 			select {
 			case <-stopped:
 			case <-time.After(5 * time.Second):

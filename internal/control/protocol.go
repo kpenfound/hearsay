@@ -6,7 +6,7 @@ import (
 )
 
 // ProtocolVersion identifies the wire contract; incompatible peers fail before dispatch.
-const ProtocolVersion = "1"
+const ProtocolVersion = "2"
 
 // Identity binds messages to one deployment and loaded configuration.
 type Identity struct {
@@ -20,6 +20,7 @@ type Stage string
 // Shared stage names are transport contracts, not scheduling logic.
 const (
 	Ingest       Stage = "ingest"
+	Sources      Stage = "sources"
 	Distill      Stage = "distill"
 	Assert       Stage = "assert"
 	Housekeeping Stage = "housekeeping"
@@ -37,6 +38,7 @@ type Window struct {
 
 // Assignment admits bounded work to a named participant.
 type Assignment struct {
+	Generation          uint64    `json:"generation"`
 	ExpiresAt           time.Time `json:"expires_at"`
 	ID                  string    `json:"id"`
 	WindowID            string    `json:"window_id"`

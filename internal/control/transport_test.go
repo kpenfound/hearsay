@@ -15,13 +15,33 @@ import (
 )
 
 func TestCommittedResponseLoss(t *testing.T) {
-	for _, operation := range []string{"append", "records and checkpoint", "stage completion"} {
+	for _, operation := range []string{"append", "records and checkpoint", "stage completion", "commit reservation", "commit validation", "commit release", "ownership"} {
 		t.Run(operation, func(t *testing.T) {
 			s, err := inbox.Open(t.Context(), options(t.TempDir()))
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer s.Close()
+			var req inbox.CommitRequest
+			var permit inbox.CommitPermit
+			if operation == "commit reservation" || operation == "commit validation" || operation == "commit release" {
+				fence, err := s.AcquireFence(t.Context(), "owner")
+				if err != nil {
+					t.Fatal(err)
+				}
+				a := control.Assignment{ID: "assignment", WindowID: "window", Participant: "worker", Fence: fence, ExpiresAt: time.Now().Add(time.Minute)}
+				v, err := control.Put(t.Context(), s, control.Assignments, a.Participant, 0, fence, a)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req = inbox.CommitRequest{ID: "transaction", Fence: fence, Participant: a.Participant, AssignmentID: a.ID, AssignmentVersion: v}
+				if operation != "commit reservation" {
+					permit, err = s.ReserveCommit(t.Context(), req)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
 			h, err := control.NewHandler(control.ServerOptions{Backend: s,
 				Identity:    control.Identity{Deployment: "test", ConfigDigest: "digest"},
 				Credentials: map[string]control.Access{serviceToken: {Service: true}}, MaxRequestBytes: 4096})
@@ -77,6 +97,51 @@ func TestCommittedResponseLoss(t *testing.T) {
 				if err != nil || state.Version != 1 || state.Value.Cursor != "next" {
 					t.Fatalf("recovered checkpoint = %+v, %v", state, err)
 				}
+			case "ownership":
+				if _, err := c.AcquireFence(t.Context(), "owner"); err == nil {
+					t.Fatal("lost ownership response was acknowledged")
+				}
+				fence, err := c.AcquireFence(t.Context(), "owner")
+				if err != nil || fence != 1 {
+					t.Fatalf("ownership retry = %d, %v", fence, err)
+				}
+			case "commit reservation":
+				if _, err := c.ReserveCommit(t.Context(), req); err == nil {
+					t.Fatal("lost reservation response was acknowledged")
+				}
+				first, err := c.ReserveCommit(t.Context(), req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				again, err := c.ReserveCommit(t.Context(), req)
+				if err != nil || first != again {
+					t.Fatalf("reservation retry = %+v, %v", again, err)
+				}
+				stats, err := c.Stats(t.Context())
+				if err != nil || stats.Reservations != 1 {
+					t.Fatalf("uncertain reservation = %+v, %v", stats, err)
+				}
+			case "commit validation":
+				if err := c.ValidateCommit(t.Context(), permit); err == nil {
+					t.Fatal("lost validation response was acknowledged")
+				}
+				if err := c.ValidateCommit(t.Context(), permit); err != nil {
+					t.Fatal(err)
+				}
+			case "commit release":
+				if err := c.ReleaseCommit(t.Context(), permit); err == nil {
+					t.Fatal("lost release response was acknowledged")
+				}
+				if err := c.ReleaseCommit(t.Context(), permit); err != nil {
+					t.Fatal(err)
+				}
+				stats, err := c.Stats(t.Context())
+				if err != nil || stats.Reservations != 0 {
+					t.Fatalf("released reservation = %+v, %v", stats, err)
+				}
+				if err := c.ValidateCommit(t.Context(), permit); !errors.Is(err, inbox.ErrFenced) {
+					t.Fatalf("finished reservation was reusable: %v", err)
+				}
 			case "stage completion":
 				completion := control.Completion{AssignmentID: "work", WindowID: "window", Participant: "worker", Complete: true}
 				if _, err := control.Put(t.Context(), c, "completion", "work", 0, 0, completion); err == nil {
@@ -93,7 +158,7 @@ func TestCommittedResponseLoss(t *testing.T) {
 			}
 			stats, err := c.Stats(t.Context())
 			wantSequence := uint64(1)
-			if operation == "stage completion" {
+			if operation != "append" && operation != "records and checkpoint" {
 				wantSequence = 0
 			}
 			if err != nil || stats.Sequence != wantSequence || stats.Pending != int(wantSequence) {

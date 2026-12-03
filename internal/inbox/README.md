@@ -82,3 +82,14 @@ and configuration used to open it. Restore it while all other owners are stopped
 A retained-storage restart preserves acknowledged work; loss of the volume does
 not. Deletion-specific payload cleanup and replay fencing belong to the deletion
 and authorization services, not retention.
+
+Commit reservations and an incomplete ownership-handoff gate persist in synced
+metadata and count against `MaxBytes`. They carry no knowledge payloads.
+`AcquireFence` and assignment version changes atomically close admission before
+examining unresolved reservations. Required authoritative exclusion runs outside
+the local transaction; no store mutex blocks a participant's validation or
+release while recovery waits. Uncertain transactions have no time-based expiry.
+A missing authoritative barrier refuses replacement with `ErrRecovery` while
+preserving the gate, fence and reservations across reopen. The
+[private commit protocol](../control/README.md#exclude-authoritative-commits-during-handoff)
+defines transaction eligibility, idempotent retries and recovery.

@@ -14,6 +14,7 @@ import (
 
 	"github.com/kpenfound/hearsay/internal/config"
 	"github.com/kpenfound/hearsay/internal/connector"
+	"github.com/kpenfound/hearsay/internal/db"
 	"github.com/kpenfound/hearsay/internal/queue"
 )
 
@@ -255,7 +256,7 @@ func RecordGesture(ctx context.Context, pool *pgxpool.Pool, repo config.Repo, re
 	}
 	var g Gesture
 	var recorded bool
-	err = pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+	err = db.InTransaction(ctx, pool, func(tx pgx.Tx) error {
 		if g, recorded, err = New(tx).ApplyGesture(ctx, repo, scope, req); err != nil {
 			return err
 		}

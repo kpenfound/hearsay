@@ -73,3 +73,19 @@ func (c *Client) Stats(ctx context.Context) (out inbox.Stats, err error) {
 }
 
 var _ inbox.Backend = (*Client)(nil)
+
+// ReserveCommit persists a transaction identity through the private owner.
+func (c *Client) ReserveCommit(ctx context.Context, r inbox.CommitRequest) (out inbox.CommitPermit, err error) {
+	err = c.call(ctx, request{Operation: "commit_reserve", Commit: r}, &out)
+	return
+}
+
+// ValidateCommit checks a reservation while its transaction holds the shared lock.
+func (c *Client) ValidateCommit(ctx context.Context, p inbox.CommitPermit) error {
+	return c.call(ctx, request{Operation: "commit_validate", Permit: p}, nil)
+}
+
+// ReleaseCommit records known transaction completion idempotently.
+func (c *Client) ReleaseCommit(ctx context.Context, p inbox.CommitPermit) error {
+	return c.call(ctx, request{Operation: "commit_release", Permit: p}, nil)
+}

@@ -12,6 +12,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/kpenfound/hearsay/internal/control"
+	"github.com/kpenfound/hearsay/internal/db"
 	"github.com/kpenfound/hearsay/internal/inbox"
 )
 
@@ -20,7 +22,10 @@ import (
 // commit returns its recorded outcome without applying the mutation again.
 // The pool boundary ensures this is a database commit, never a savepoint release.
 func Replay(ctx context.Context, pool *pgxpool.Pool, record inbox.Record, apply func(context.Context, pgx.Tx) (inbox.Outcome, error)) (inbox.Outcome, error) {
-	tx, err := pool.Begin(ctx)
+	if err := control.Check(ctx); err != nil {
+		return inbox.Outcome{}, err
+	}
+	tx, err := db.Begin(ctx, pool, pgx.TxOptions{})
 	if err != nil {
 		return inbox.Outcome{}, fmt.Errorf("beginning ingestion replay: %w", err)
 	}
@@ -62,6 +67,9 @@ func Replay(ctx context.Context, pool *pgxpool.Pool, record inbox.Record, apply 
 	}
 	if _, err := tx.Exec(ctx, "INSERT INTO ingestion_replay (receipt, payload_hash, outcome) VALUES ($1, $2, $3)", record.Receipt.ID, sum[:], encoded); err != nil {
 		return inbox.Outcome{}, fmt.Errorf("recording ingestion replay: %w", err)
+	}
+	if err := control.Check(ctx); err != nil {
+		return inbox.Outcome{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return inbox.Outcome{}, fmt.Errorf("committing ingestion replay: %w", err)

@@ -85,6 +85,9 @@ func TestParticipantAcrossPrivateBoundary(t *testing.T) {
 				}
 				cancel()
 			}
+			if reason == "revocation" {
+				cancel()
+			}
 			select {
 			case err := <-stopped:
 				if reason == "completion" && err != nil {

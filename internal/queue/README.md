@@ -145,3 +145,12 @@ zero; the defaults are the ones the constants document.
   concurrent workers over jobs sharing a key and fails if two are ever running
   at once. Keep it that way — it is the reason the queue is code we own rather
   than a library.
+
+Admitted handlers, feed/cursor transactions, claims, holds, completion/failure,
+heartbeats, reclaim/purge and pool-backed enqueues/expedites use the shared
+`db.Begin`/`db.InTransaction` commit boundary. Pool-backed enqueues include the
+assertion sweeps for documents, decisions, assertions and owed replies. Enqueues
+on an existing transaction stay atomic with their caller. Handler writes retain
+the job-attempt row lock and lease check inside the shared deployment lock;
+transactional notifications retain their commit semantics. Synchronous callers
+without stage admission retain their ordinary database path.

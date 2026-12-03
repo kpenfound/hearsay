@@ -10,14 +10,10 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
-	"github.com/kpenfound/hearsay/internal/config"
-	"github.com/kpenfound/hearsay/internal/control"
-	"github.com/kpenfound/hearsay/internal/control/controltest"
-	"github.com/kpenfound/hearsay/internal/service/assertworker"
-	"github.com/kpenfound/hearsay/internal/service/distiller"
 	"github.com/kpenfound/hearsay/internal/telemetry/logtest"
 )
 
@@ -73,18 +69,16 @@ func (r *e2eRun) startAll(dir string, probes ...string) (stop func(), distillerA
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() {
-		done <- run(ctx, []string{"all", "--config", dir, "--listen", r.hooks, "--api-listen", r.apiAddr,
+		done <- runAllWithClock(ctx, []string{"--config", dir, "--listen", r.hooks, "--api-listen", r.apiAddr,
 			"--data-dir", dataDir, "--data-retained", "--deployment", "e2e", "--control-listen", controlAddr,
-			"--distiller-listen", distillerAddr, "--assert-worker-listen", assertAddr, "--log-format", "json"}, io.Discard, r.stderr)
+			"--inbox-outcome-retention", "87600h", "--distiller-listen", distillerAddr, "--assert-worker-listen", assertAddr, "--log-format", "json"}, io.Discard, r.stderr, &stackClock{now: time.Now()})
 	}()
-	stopAdmissions := func() {}
 	stopped := false
 	stop = func() {
 		if stopped {
 			return
 		}
 		stopped = true
-		stopAdmissions()
 		cancel()
 		select {
 		case err := <-done:
@@ -116,18 +110,6 @@ func (r *e2eRun) startAll(dir string, probes ...string) (stop func(), distillerA
 			})
 		}
 	}
-	cfg := config.Default()
-	if err := loadConfig(t.Context(), &cfg, dir); err != nil {
-		t.Fatal(err)
-	}
-	backend, err := control.NewClient("http://"+controlAddr, os.Getenv("HEARSAY_CONTROL_TOKEN"),
-		control.Identity{Deployment: "e2e", ConfigDigest: cfg.Repo.Digest})
-	if err != nil {
-		t.Fatal(err)
-	}
-	stopAdmissions = controltest.Start(t, backend,
-		controltest.Participant{Name: distiller.Name, Stage: control.Distill},
-		controltest.Participant{Name: assertworker.Name, Stage: control.Assert})
 	return stop, distillerAddr, assertAddr
 }
 
@@ -188,4 +170,31 @@ func serveModelStub(w http.ResponseWriter, r *http.Request, structured func(tool
 		"content": []any{map[string]any{"type": "tool_use", "id": "toolu_stub", "name": tool.Name, "input": answer}},
 		"usage":   map[string]int{"input_tokens": 1, "output_tokens": 1},
 	})
+}
+
+type stackClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *stackClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *stackClock) Wait(ctx context.Context, until time.Time) error {
+	timer := time.NewTimer(e2ePollEvery)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+	}
+	c.mu.Lock()
+	if until.After(c.now) {
+		c.now = until
+	}
+	c.mu.Unlock()
+	return nil
 }

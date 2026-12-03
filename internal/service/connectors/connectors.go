@@ -39,6 +39,7 @@ import (
 	"github.com/kpenfound/hearsay/internal/l2"
 	"github.com/kpenfound/hearsay/internal/service"
 	"github.com/kpenfound/hearsay/internal/telemetry"
+	"github.com/kpenfound/hearsay/internal/window"
 )
 
 // Name is the subcommand this service runs as.
@@ -56,6 +57,8 @@ type Deps struct {
 	Readiness *service.Readiness
 	// Control is the durable owner or a private client for source-sharded processes.
 	Control inbox.Backend
+	// WindowClock supplies scheduling time; nil uses the common production clock.
+	WindowClock window.Clock
 	// RunIngestion drives explicitly admitted cutoff replay; nil admits no replay.
 	RunIngestion func(context.Context, *ingress.Drainer) error
 	// RunSources admits authoritative collection after captured ingestion has drained.
@@ -129,6 +132,14 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 			}()
 			hostRun = host.Run
 		}
+	}
+
+	if local, ok := deps.Control.(*inbox.Store); ok && deps.Pool != nil {
+		local.SetCommitBarrier(db.CommitBarrier(deps.Pool))
+	}
+
+	if err := windowRunners(ctx, cfg, &deps, hostRun != nil); err != nil {
+		return err
 	}
 
 	if (deps.RunIngestion != nil || deps.RunSources != nil) && (deps.Control == nil || deps.Pool == nil) {

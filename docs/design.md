@@ -508,6 +508,39 @@ decide their business completion barriers. See
 [durable owner configuration](config.md#durable-owner-and-private-clients) for
 storage, identity, private connectivity, retention and recovery requirements.
 
+The inbox owner hosts the processing coordinator on UTC quarter-hour boundaries.
+Each window retains its identity, fixed cutoff and stage progress across restart.
+Captured ingestion must have confirmed committed or permitted terminal outcomes
+before source collection, exposure/resync and downstream processing are admitted.
+Source-generated emissions commit through receipt replay in the same window;
+unrelated later arrivals remain pending. Distillation, assertions and
+housekeeping run consecutively. Deferred or failed work retains the active
+window for admitted recovery; an overrun cannot admit an overlapping batch.
+
+Authoritative replay and worker writes reserve commit admission durably before
+taking a deployment-scoped shared PostgreSQL transaction lock. Admission is
+rechecked under the lock and immediately before the outer COMMIT, and the lock
+lasts through COMMIT/ROLLBACK. Ownership or assignment replacement closes local
+admission first. Outstanding or uncertain reservations require the matching
+exclusive PostgreSQL lock through the durable replacement; a transaction already
+eligible may finish before replacement becomes effective. Reservation-free
+ownership stays local. Incomplete handoffs and uncertain transactions survive
+restart without expiry; unavailable recovery leaves admission blocked and local
+status reports `ownership_commit_recovery`. See the
+[commit and handoff contract](../internal/control/README.md#exclude-authoritative-commits-during-handoff)
+for lock order, private retries and protocol-compatible drain requirements.
+Ownership fencing does not replace authorization or deletion scope fencing.
+
+Projection participants register bounded preparation through the private control
+boundary. A completed generation publishes in one local transaction only after
+pipeline and registered preparation barriers succeed. Failed preparations leave
+the previous completed generation current. Consumers stage data by generation
+and observe its publication marker before exposing it. A content generation
+never establishes permission. Local status includes cutoff, stage, failure,
+retry, backlog, overrun and the last successful generation's age. The command
+`hearsay window-status` reads that status without Postgres. See
+[the coordinator contract](../internal/window/README.md) for admission and recovery.
+
 Four processes:
 
 - Connectors. One process can host multiple source instances; `--source`
