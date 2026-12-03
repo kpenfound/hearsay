@@ -35,6 +35,9 @@ func TestAdmittedStageReadiness(t *testing.T) {
 		{name: "missing model", stage: control.Assert, result: control.StageResult{Code: "model_unavailable"}, want: 503},
 		{name: "canceled attempt cannot recover", stage: control.Assert, result: control.StageResult{Complete: true}, cancel: true, want: 503},
 		{name: "completed retry", stage: control.Assert, result: control.StageResult{Complete: true}, want: 200},
+		{name: "ACL reconciliation failure", stage: control.ReconcileAuthorization, result: control.StageResult{}, err: failure, want: 503},
+		{name: "capture cannot clear failed verification", stage: control.CaptureAuthorization, result: control.StageResult{Complete: true}, want: 503},
+		{name: "ACL reconciliation recovery", stage: control.ReconcileAuthorization, result: control.StageResult{Complete: true}, want: 200},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())

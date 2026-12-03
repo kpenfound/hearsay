@@ -25,6 +25,8 @@ import (
 )
 
 type deleteWorld struct {
+	calls      *api.Calls
+	repo       config.Repo
 	src, other string
 	url        string
 	pool       *pgxpool.Pool
@@ -72,10 +74,12 @@ func newDeleteWorld(t *testing.T) *deleteWorld {
 		t.Cleanup(srv.Close)
 		w.hooks[src.ID] = srv
 	}
-	calls, err := api.NewCalls(pool, config.Repo{Sources: sources, Principals: principals}, nil)
+	calls, err := trustedCalls(t, pool, config.Repo{Sources: sources, Principals: principals}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	w.calls = calls
+	w.repo = config.Repo{Sources: sources, Principals: principals}
 	inner := api.Handler(calls, pool)
 	server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		w.mu.Lock()

@@ -89,3 +89,9 @@ func (c *Client) ValidateCommit(ctx context.Context, p inbox.CommitPermit) error
 func (c *Client) ReleaseCommit(ctx context.Context, p inbox.CommitPermit) error {
 	return c.call(ctx, request{Operation: "commit_release", Permit: p}, nil)
 }
+
+// Compact removes resolved payloads under atomically checked cleanup admission.
+func (c *Client) Compact(ctx context.Context, proof inbox.Batch, cutoff uint64) (out int, err error) {
+	err = c.call(ctx, request{Operation: "compact", Batch: proof, Cutoff: cutoff}, &out)
+	return
+}

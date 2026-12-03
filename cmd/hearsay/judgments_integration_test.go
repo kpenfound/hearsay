@@ -16,11 +16,13 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/kpenfound/hearsay/internal/authorization"
 	"github.com/kpenfound/hearsay/internal/config"
 	"github.com/kpenfound/hearsay/internal/config/configtest"
 	"github.com/kpenfound/hearsay/internal/connector"
 	"github.com/kpenfound/hearsay/internal/control"
 	"github.com/kpenfound/hearsay/internal/control/controltest"
+	"github.com/kpenfound/hearsay/internal/inbox"
 	"github.com/kpenfound/hearsay/internal/l0"
 	"github.com/kpenfound/hearsay/internal/l1"
 	"github.com/kpenfound/hearsay/internal/llm"
@@ -31,13 +33,15 @@ import (
 )
 
 type jevWorld struct {
-	pool   *pgxpool.Pool
-	cfg    *config.Config
-	jev    *ruleJev
-	events []connector.Event
-	docs   []l1.Document
-	probes []string
-	calls  *api.Calls
+	pool          *pgxpool.Pool
+	cfg           *config.Config
+	jev           *ruleJev
+	events        []connector.Event
+	docs          []l1.Document
+	probes        []string
+	calls         *api.Calls
+	backend       inbox.Backend
+	stopAdmission func()
 }
 
 type ruleJev struct {
@@ -135,7 +139,8 @@ func newJevWorld(t *testing.T) *jevWorld {
 		t.Fatal(err)
 	}
 	backend := controltest.Open(t)
-	controltest.Start(t, backend,
+	w.backend = backend
+	w.stopAdmission = controltest.Start(t, backend,
 		controltest.Participant{Name: distiller.Name, Stage: control.Distill},
 		controltest.Participant{Name: assertworker.Name, Stage: control.Assert})
 	ctx, cancel := context.WithCancel(t.Context())
@@ -164,6 +169,9 @@ func newJevWorld(t *testing.T) *jevWorld {
 		}
 	})
 	if w.calls, err = api.NewCalls(pool, cfg.Repo, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.calls.WithAuthorization(t.Context(), backend); err != nil {
 		t.Fatal(err)
 	}
 	return w
@@ -239,6 +247,7 @@ func (w *jevWorld) readiness(t *testing.T) []llm.JudgmentStatus {
 
 func TestJevDecidesTheRunningPipeline(t *testing.T) {
 	w := newJevWorld(t)
+	defer w.recordFailureState(t)
 	w.ingest(t, 0)
 	w.awaitAsserted(t, 0)
 	w.ingest(t, 1)
@@ -274,6 +283,7 @@ func TestJevDecidesTheRunningPipeline(t *testing.T) {
 		}
 	}
 
+	w.quiet(t)
 	before := w.jev.calls()
 	var first []byte
 	for range 2 {
@@ -325,4 +335,43 @@ func TestAJevOutageFailsTheJobUntilItRecovers(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.awaitAsserted(t, 0)
+}
+
+func (w *jevWorld) recordFailureState(t *testing.T) {
+	if !t.Failed() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
+	defer cancel()
+	digest, err := w.cfg.Repo.SecurityDigest()
+	if err != nil {
+		t.Logf("failure security digest: %v", err)
+		return
+	}
+	pending, err := (authorization.Authority{Backend: w.backend, Digest: digest}).Pending(ctx)
+	t.Logf("failure security fences: %+v; error=%v", pending, err)
+	for _, name := range []string{distiller.Name, assertworker.Name} {
+		a, err := control.Read[control.Assignment](ctx, w.backend, control.Assignments, name)
+		t.Logf("failure assignment: version=%d admission=%+v error=%v", a.Version, a.Value, err)
+		c, err := control.Read[control.Completion](ctx, w.backend, control.Completions, a.Value.ID)
+		t.Logf("failure completion: version=%d assignment=%s participant=%s complete=%t code=%s fence=%d error=%v", c.Version, c.Value.AssignmentID, c.Value.Participant, c.Value.Complete, c.Value.Code, c.Value.Fence, err)
+	}
+}
+
+func (w *jevWorld) quiet(t *testing.T) {
+	t.Helper()
+	w.stopAdmission()
+	for _, name := range []string{distiller.Name, assertworker.Name} {
+		a, err := control.Read[control.Assignment](t.Context(), w.backend, control.Assignments, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		await(t, func() bool {
+			c, err := control.Read[control.Completion](t.Context(), w.backend, control.Completions, a.Value.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return c.Version != 0 && c.Value.Complete
+		})
+	}
 }

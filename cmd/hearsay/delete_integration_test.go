@@ -227,8 +227,12 @@ func TestDeleteApplyNamesAConfiguredHumanOperator(t *testing.T) {
 	}
 
 	out.Reset()
+	safety := deletionControl(t, configPath)
 	if err := run(ctx, append(append([]string{}, selector...), "--database-url", url, "--config", configPath, "--apply", "--principal", "pat", "--json"), &out, &stderr); err != nil {
 		t.Fatalf("apply = %v", err)
+	}
+	if _, err := safety.Snapshot(ctx); err == nil {
+		t.Fatal("operator deletion left serving authority usable")
 	}
 	var applied deletion.Applied
 	if err := json.Unmarshal(out.Bytes(), &applied); err != nil {

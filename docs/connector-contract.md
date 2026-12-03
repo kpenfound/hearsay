@@ -2306,3 +2306,29 @@ breaking change, called out in the pull request description, not a quiet edit
 here. Adding an optional payload
 field or a core kind is additive and needs only this document and the code
 updated together, in the same commit.
+
+## Security admission and completion
+
+The shipped runtime applies trusted local authorization guards to shared source
+acceptance, receipt replay and `Gate.RequestResync`. Authenticate, validate and
+check allowlists before invoking them. An accepted change with unproven source
+access fences serving before acknowledgement; tombstones and deletion requests
+retain deletion fences for their cleanup lifecycle. GitHub privatization
+establishes the container resync fence before its queued receipt. Stream resync
+requests and admitted exposure reconciliation use that same gate.
+
+Replay holds its mutation reservation through the actual Postgres transaction
+and durable receipt outcome. A failed or uncertain attempt cannot establish
+completion. Retrying the same receipt through the transactional replay writer
+preserves its receipt-lock exclusion and immutable outcome. Retained pending
+security records and owed resyncs are fenced before serving initialization.
+
+A resync records source completion only after all emissions have confirmed commits
+and its exact durable obligation is no longer owed. Resolved ingestion receipts
+and settled resyncs retain their serving fences until authoritative reconciliation
+proves safe ACLs for every affected derived serving path. Capture their exact
+security tokens durably before that derived work. A callback return, completed
+stage, content generation, timer or broadcast cannot clear a fence. The trusted safety and
+completion interfaces are described in
+[the authorization contract](../internal/authorization/README.md). Deletion
+payload cleanup and source-specific tombstones retain their source rules.

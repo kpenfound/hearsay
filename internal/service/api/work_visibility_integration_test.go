@@ -72,7 +72,7 @@ func newWorkVisibilityWorld(t *testing.T, repos ...string) *workVisibilityWorld 
 		ps[i].TokenEnv = env
 		t.Setenv(env, "reach-"+ps[i].ID+"-credential")
 	}
-	w.calls, err = api.NewCalls(pool, config.Repo{Principals: ps, Sources: []connector.SourceConfig{{ID: "projects", Type: "work", Containers: []string{"*"}}}}, nil)
+	w.calls, err = trustedCalls(t, pool, config.Repo{Principals: ps, Sources: []connector.SourceConfig{{ID: "projects", Type: "work", Containers: []string{"*"}}}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

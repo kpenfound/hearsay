@@ -55,11 +55,20 @@ type admittedTx struct {
 // Begin begins an outer transaction with commit exclusion for admitted contexts.
 // The shared lock precedes business row/artifact locks and lasts through COMMIT or ROLLBACK.
 func Begin(ctx context.Context, pool *pgxpool.Pool, opts pgx.TxOptions) (pgx.Tx, error) {
+	return begin(ctx, pool.BeginTx, opts)
+}
+
+// BeginOn retains admitted outer transaction exclusion on an acquired connection.
+func BeginOn(ctx context.Context, conn *pgxpool.Conn, opts pgx.TxOptions) (pgx.Tx, error) {
+	return begin(ctx, conn.BeginTx, opts)
+}
+
+func begin(ctx context.Context, start func(context.Context, pgx.TxOptions) (pgx.Tx, error), opts pgx.TxOptions) (pgx.Tx, error) {
 	reservation, err := control.ReserveCommit(ctx)
 	if err != nil {
 		return nil, err
 	}
-	tx, err := pool.BeginTx(ctx, opts)
+	tx, err := start(ctx, opts)
 	if err != nil {
 		if reservation != nil {
 			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)

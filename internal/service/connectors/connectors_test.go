@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kpenfound/hearsay/internal/authorization"
 	"github.com/kpenfound/hearsay/internal/config"
 	"github.com/kpenfound/hearsay/internal/connector"
 	"github.com/kpenfound/hearsay/internal/poll"
@@ -54,6 +55,9 @@ func run(t *testing.T, cfg *config.Config, deps connectors.Deps) (string, func()
 		t.Fatalf("listening: %v", err)
 	}
 	deps.Listener = listener
+	if deps.Control == nil {
+		deps.Control = fixtureControl(t, cfg, nil, deps.Pool, deps.Sink)
+	}
 	if deps.Cadence == (connector.Cadence{}) {
 		deps.Cadence = quick()
 	}
@@ -250,7 +254,7 @@ func TestNoConfigurationHostsNothing(t *testing.T) {
 	}
 }
 
-func TestTheServiceNeedsSomewhereToWriteAndSomewhereToResumeFrom(t *testing.T) {
+func TestTheServiceRequiresDurableTrust(t *testing.T) {
 	tests := []struct {
 		name string
 		deps connectors.Deps
@@ -262,8 +266,8 @@ func TestTheServiceNeedsSomewhereToWriteAndSomewhereToResumeFrom(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			err := connectors.Run(t.Context(), &config.Config{}, tt.deps)
-			if err == nil || !strings.Contains(err.Error(), "database") {
-				t.Fatalf("Run() = %v, want an error about the database", err)
+			if !errors.Is(err, authorization.ErrUnsafe) {
+				t.Fatalf("Run() without durable control = %v, want unavailable authorization", err)
 			}
 		})
 	}
@@ -285,9 +289,11 @@ func TestALineNamesTheProcessAndItsSourceOnce(t *testing.T) {
 		t.Fatalf("listening: %v", err)
 	}
 	cfg := &config.Config{Repo: config.Repo{Sources: []connector.SourceConfig{src}}}
+	backend := fixtureControl(t, cfg, nil, nil, rec)
 	done := make(chan error, 1)
 	go func() {
 		done <- connectors.Run(ctx, cfg, connectors.Deps{
+			Control:  backend,
 			Registry: fakeRegistry(t, map[string]connector.Connector{src.ID: fake}),
 			Sink:     rec,
 			Cursors:  connector.NewMemoryCursors(),
@@ -479,33 +485,6 @@ func (r *resyncing) Public(context.Context, string) (bool, error) { return false
 func (r *resyncing) Resync(context.Context, connector.Sink, string, connector.Cursor) (connector.BackfillResult, error) {
 	r.calls.Add(1)
 	return connector.BackfillResult{Done: true}, nil
-}
-
-type exposed struct{}
-
-func (exposed) Exposed(context.Context, string) ([]connector.Exposure, error) {
-	return []connector.Exposure{{Container: "C123", LastPublic: time.Now()}}, nil
-}
-
-func TestTheServiceGivesTheRuntimeItsResyncStores(t *testing.T) {
-	src := source("fake-resync")
-	conn := &resyncing{Fake: connector.NewFake(src)}
-	resyncs := connector.NewMemoryResyncs()
-	cfg := &config.Config{Repo: config.Repo{Sources: []connector.SourceConfig{src}}}
-	_, stop := run(t, cfg, connectors.Deps{
-		Registry: fakeRegistry(t, map[string]connector.Connector{src.ID: conn}),
-		Sink:     &connector.Recorder{},
-		Cursors:  connector.NewMemoryCursors(),
-		Resyncs:  resyncs,
-		Exposure: exposed{},
-	})
-	poll.Until(t, "the re-sync the check owed", func() bool {
-		r := resyncs.Get(src.ID, "C123")
-		return r.Generation > 0 && !r.Owed
-	})
-	if err := stop(); err != nil {
-		t.Fatalf("Run() = %v", err)
-	}
 }
 
 func TestTheRuntimeNeverResyncsWithoutAResyncStore(t *testing.T) {

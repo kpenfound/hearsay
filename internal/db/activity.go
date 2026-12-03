@@ -22,6 +22,7 @@ const (
 	Assertion         WakeReason = "assertion"
 	Housekeeping      WakeReason = "housekeeping"
 	Projection        WakeReason = "projection"
+	Authorization     WakeReason = "authorization_reconciliation"
 	Demand            WakeReason = "demand"
 	Diagnostic        WakeReason = "diagnostic"
 	OwnershipRecovery WakeReason = "ownership_commit_recovery"
@@ -38,7 +39,7 @@ func WithWake(ctx context.Context, reason WakeReason) context.Context {
 func wake(ctx context.Context) WakeReason {
 	reason, _ := ctx.Value(reasonKey{}).(WakeReason)
 	switch reason {
-	case Startup, Ingestion, Distillation, Assertion, Housekeeping, Projection, Diagnostic, OwnershipRecovery:
+	case Startup, Ingestion, Distillation, Assertion, Housekeeping, Projection, Authorization, Diagnostic, OwnershipRecovery:
 		return reason
 	default:
 		return Demand

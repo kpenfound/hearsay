@@ -113,3 +113,10 @@ coordinator and perform queue retention/reclamation in admitted housekeeping.
 Waiting for the next assignment uses durable private state subscriptions without
 Postgres listeners or polling. Explicit synchronous mutations keep their existing
 transaction and serial-key contracts.
+
+The durable connectors owner registers and runs `SourceAuthorization` beside
+ingestion. The coordinator admits its source-token capture before distillation
+and its authoritative ACL verification after assertion. Both are finite stages
+over the same private boundary. Verification failures report blocked processing;
+source fences remain effective across retries and restart. Ownership and
+assignment guards protect completion without advancing assignment versions.

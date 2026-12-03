@@ -236,3 +236,17 @@ their membership. Stored candidate evidence uses conversation scopes too,
 with the same source fallback for derived shapes. The default is a full L1 input
 snapshot for assertion consumers. Do not use source-built identity when the
 question depends on previously generated L1 text.
+
+`VerifySourceACLs` is the admitted security reconciliation check. It pages every
+document belonging to or citing the selected sources and checks every served
+grant against both retained and current L0 revision ACLs. Missing or retracted
+provenance and a broader derived grant refuse reconciliation. The caller owns
+a consistent authoritative transaction and guards concurrent security changes;
+the check does not grant reader access or retire a security fence. Existing
+reader filters still resolve container grants from current L0 access.
+
+Document writes lock their L0 provenance rows and reject operator-deleted
+references. Deletion takes the judgment input exclusion before walking derived
+provenance, so a concurrent document either commits before that walk or fails
+against the redacted source rows. A delayed write cannot recreate a removed
+projection from deleted evidence.

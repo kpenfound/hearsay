@@ -48,7 +48,7 @@ closes it before returning idle; pool expiry cannot close a dedicated socket.
 `PoolConfig` attaches `Activity` to pgx and the dialed sockets. Copies of a pool's
 connection configuration share accounting, including dedicated connections.
 `WithWake` labels startup, ingestion, distillation, assertion, housekeeping,
-projection, demand, diagnostic and ownership commit recovery work.
+projection, authorization reconciliation, demand, diagnostic and ownership commit recovery work.
 Unlabeled/unknown reasons count as demand, so unclassified work is visible.
 Snapshot deltas expose connection attempts,
 acquisitions, statements, batches, copies, prepares and raw socket writes/bytes,

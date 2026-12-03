@@ -151,6 +151,9 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 	if err != nil {
 		return err
 	}
+	if err := calls.WithAuthorization(ctx, deps.Control); err != nil {
+		return err
+	}
 	listener := deps.Listener
 	if listener == nil {
 		addr := deps.Listen
@@ -261,13 +264,17 @@ func Handler(calls *Calls, pool *pgxpool.Pool, local ...*service.Readiness) http
 			writeError(w, fail(http.StatusRequestEntityTooLarge, "the request body is over %d bytes", MaxRequest))
 			return
 		}
-		body, err := calls.Call(r.Context(), caller, r.PathValue("call"), args)
-		if err != nil {
+		err = calls.Deliver(r.Context(), caller, r.PathValue("call"), args, func(body []byte) error {
+			w.Header().Set("Content-Type", "application/json")
+			if _, err := w.Write(body); err != nil {
+				return err
+			}
+			return flushResponse(w)
+		})
+		if err != nil && !errors.Is(err, errDelivery) {
 			writeError(w, asError(err))
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(body)
 	})
 	mux.HandleFunc("GET /v1/", func(w http.ResponseWriter, r *http.Request) {
 		if strings.Trim(r.URL.Path, "/") != "v1" {

@@ -66,6 +66,10 @@ func sourceWindow(t *testing.T, restart bool) {
 	if err := registry.Register(obsidian.Type, obsidian.Factory); err != nil {
 		t.Fatal(err)
 	}
+	queuedSource := connector.SourceConfig{ID: source + "-queued", Type: connector.FakeType, Containers: []string{"Notes"}}
+	if err := registry.Register(connector.FakeType, connector.FakeFactory); err != nil {
+		t.Fatal(err)
+	}
 	token := "01234567890123456789012345678901"
 	options := inbox.Options{Directory: t.TempDir(), Deployment: "test", ConfigDigest: "test",
 		MaxBytes: 1 << 24, MaxPending: 100, MaxPayload: 1 << 20, OutcomeRetention: time.Hour}
@@ -79,11 +83,11 @@ func sourceWindow(t *testing.T, restart bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	acceptance := ingress.Events(host.Store, src, connector.Descriptor{Kinds: []connector.Kind{connector.KindTombstone}}, func(string) error { return nil })
+	acceptance := ingress.Events(host.Store, queuedSource, connector.Descriptor{Kinds: []connector.Kind{connector.KindIssue}}, func(string) error { return nil })
 	post := func(id string) inbox.Receipt {
 		t.Helper()
-		ev := connector.Event{Source: source, NativeID: id, Kind: connector.KindTombstone, Time: time.Now(),
-			Payload: connector.Payload{Artifact: id, Target: "removed-" + id, Author: &connector.Identity{Source: "people", Kind: connector.IdentityUser, NativeID: "owner"}, Container: connector.Container{Kind: connector.ContainerFolder, NativeID: "Notes"}},
+		ev := connector.Event{Source: queuedSource.ID, NativeID: id, Kind: connector.KindIssue, Time: time.Now(),
+			Payload: connector.Payload{Artifact: id, Text: "captured source content", Author: &connector.Identity{Source: "people", Kind: connector.IdentityUser, NativeID: "owner"}, Container: connector.Container{Kind: connector.ContainerFolder, NativeID: "Notes"}},
 			ACL:     connector.ACL{{Kind: connector.ACLPublic}}}
 		raw, err := json.Marshal(ev)
 		if err != nil {
@@ -115,7 +119,7 @@ func sourceWindow(t *testing.T, restart bool) {
 		}
 		return commit(ctx)
 	}
-	cfg := &config.Config{Control: config.Control{Mode: "owner"}, Repo: config.Repo{Sources: []connector.SourceConfig{src}}}
+	cfg := &config.Config{Control: config.Control{Mode: "owner"}, Repo: config.Repo{Sources: []connector.SourceConfig{src, queuedSource}}}
 	startConnectors := func() func() {
 		t.Helper()
 		listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -174,7 +178,7 @@ func sourceWindow(t *testing.T, restart bool) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		acceptance = ingress.Events(host.Store, src, connector.Descriptor{Kinds: []connector.Kind{connector.KindTombstone}}, func(string) error { return nil })
+		acceptance = ingress.Events(host.Store, queuedSource, connector.Descriptor{Kinds: []connector.Kind{connector.KindIssue}}, func(string) error { return nil })
 		stopConnectors = startConnectors()
 		stopPeers = peers(t, client, handle)
 	}

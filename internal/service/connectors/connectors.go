@@ -29,6 +29,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/kpenfound/hearsay/internal/authorization"
 	"github.com/kpenfound/hearsay/internal/config"
 	"github.com/kpenfound/hearsay/internal/connector"
 	"github.com/kpenfound/hearsay/internal/connector/ingress"
@@ -152,6 +153,17 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 	defer stopReadiness()
 	ctx = service.WithReadiness(db.WithWake(ctx, db.Ingestion), local)
 
+	if deps.Control == nil {
+		return authorization.ErrUnsafe
+	}
+
+	digest, err := cfg.Repo.SecurityDigest()
+	if err != nil {
+		return err
+	}
+	if err := secureDeps(ctx, digest, cfg.Repo.Sources, &deps); err != nil {
+		return err
+	}
 	sink, cursors, err := stores(deps)
 	if err != nil {
 		return err
@@ -166,6 +178,9 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 		return stoppingEarly(ctx, err)
 	}
 	resyncs, exposure := resyncStores(deps)
+	if deps.Control != nil && deps.Resyncs == nil {
+		resyncs = securedResyncs{ResyncStore: resyncs, authority: authorization.Authority{Backend: deps.Control, Digest: digest}}
+	}
 	commands := deps.Commands
 	if commands == nil && deps.Pool != nil {
 		c, err := l2.NewCommands(deps.Pool, cfg.Repo)
@@ -229,7 +244,30 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 			defer stop()
 			writer := &ingress.PostgresWriter{Pool: deps.Pool}
 			fail("source work", deps.RunSources(ctx, func(ctx context.Context, fence uint64) error {
-				return runtime.RunSources(ctx, ingress.AdmittedFactory(deps.Control, deps.AdmissionGuard, writer, deps.ReplayGuard, fence))
+				safety := authorization.Authority{Backend: deps.Control, Digest: digest}
+				if err := safety.Reconcile(ctx); err != nil {
+					return err
+				}
+				if err := runtime.RunSources(ctx, ingress.AdmittedFactory(deps.Control, deps.AdmissionGuard, writer, deps.ReplayGuard, fence)); err != nil {
+					return err
+				}
+				if deps.Resyncs == nil {
+					for _, source := range sources {
+						all, err := resyncs.Resyncs(ctx, source.ID)
+						if err != nil {
+							return err
+						}
+						for _, settled := range all {
+							if settled.Owed || settled.ResyncedAt.IsZero() {
+								continue
+							}
+							if err := safety.CompleteResync(ctx, source.ID, settled); err != nil {
+								return err
+							}
+						}
+					}
+				}
+				return safety.Reconcile(ctx)
 			}))
 		}()
 	}
@@ -245,7 +283,8 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 				}
 				return out, err
 			}}
-			fail("ingestion", deps.RunIngestion(ctx, &ingress.Drainer{Backend: deps.Control, Writer: writer, Guard: deps.ReplayGuard}))
+			safety := authorization.Authority{Backend: deps.Control, Digest: digest}
+			fail("ingestion", deps.RunIngestion(ctx, &ingress.Drainer{Backend: deps.Control, Writer: writer, Guard: deps.ReplayGuard, Reconcile: safety.Reconcile}))
 		}()
 	}
 	if hostRun != nil {

@@ -24,7 +24,7 @@ func TestContainerAccessChangeInvalidatesBundleWithoutRepost(t *testing.T) {
 		Sources:    []connector.SourceConfig{{ID: "cache-work", Type: "work"}},
 		Principals: []principal.Principal{{ID: "reader", Kind: principal.KindHuman, TokenEnv: "CONTAINER_CACHE_READER", Grant: principal.Grant{Scopes: principal.AllScopes()}}},
 	}
-	calls, err := NewCalls(pool, repo, nil)
+	calls, err := trustedLocalCalls(t, pool, repo, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

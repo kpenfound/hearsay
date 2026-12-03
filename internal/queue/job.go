@@ -237,6 +237,8 @@ type Job struct {
 	// StartedAt is when the current run began, and is zero on a job that is
 	// not running or has been put back to pending.
 	StartedAt time.Time
+	// LeaseExpiresAt is the active attempt deadline, or zero without a live lease.
+	LeaseExpiresAt time.Time
 	// FinishedAt is zero until the job is done or failed.
 	FinishedAt time.Time
 	// LastError is why the most recent attempt did not succeed. It survives a

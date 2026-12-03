@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kpenfound/hearsay/internal/config"
 	"github.com/kpenfound/hearsay/internal/control"
 	"github.com/kpenfound/hearsay/internal/control/controltest"
 	"github.com/kpenfound/hearsay/internal/inbox"
@@ -28,8 +29,12 @@ func TestWindowStatusUsesPrivateProgressWithoutDatabase(t *testing.T) {
 	if _, err := backend.Append(t.Context(), inbox.AppendRequest{Owner: "source", Kind: "ingest.event", Identity: "queued", Payload: []byte("queued")}); err != nil {
 		t.Fatal(err)
 	}
+	digest, err := (config.Repo{}).SecurityDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
 	handler, err := control.NewHandler(control.ServerOptions{Backend: backend, MaxRequestBytes: 16 << 20,
-		Identity: control.Identity{Deployment: "test", ConfigDigest: "unconfigured"}, Credentials: map[string]control.Access{token: {Service: true}}})
+		Identity: control.Identity{Deployment: "test", ConfigDigest: digest}, Credentials: map[string]control.Access{token: {Service: true}}})
 	if err != nil {
 		t.Fatal(err)
 	}

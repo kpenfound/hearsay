@@ -126,7 +126,7 @@ func newReachWorld(t *testing.T) *reachWorld {
 		tokens[principals[i].ID] = "reach-" + principals[i].ID + "-credential"
 		t.Setenv(env, tokens[principals[i].ID])
 	}
-	calls, err := api.NewCalls(pool, config.Repo{Principals: principals}, nil)
+	calls, err := trustedCalls(t, pool, config.Repo{Principals: principals}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

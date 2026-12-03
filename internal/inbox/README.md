@@ -80,8 +80,15 @@ stable identity resolves.
 Back up the directory with the owner stopped and retain the deployment identity
 and configuration used to open it. Restore it while all other owners are stopped.
 A retained-storage restart preserves acknowledged work; loss of the volume does
-not. Deletion-specific payload cleanup and replay fencing belong to the deletion
-and authorization services, not retention.
+not. Deletion and authorization own cleanup admission. `Compact` checks the supplied
+state versions and ownership in the same local transaction that discards resolved
+payloads through a cutoff. It preserves original acceptance hashes, ownership,
+receipts and safe outcomes, so identical retries return their original receipts
+and changed bytes still conflict. Pending unrelated work remains intact.
+A terminal `deleted` replay outcome also discards its payload immediately.
+Redacted records survive integrity checks and reopen with no payload bytes.
+These are logical deletion guarantees; retained-volume and backup access remains
+subject to the deployment's storage policy.
 
 Commit reservations and an incomplete ownership-handoff gate persist in synced
 metadata and count against `MaxBytes`. They carry no knowledge payloads.

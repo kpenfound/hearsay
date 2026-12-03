@@ -31,7 +31,7 @@ var (
 )
 
 const jobColumns = `id, target_id, serial_key, priority, state, attempt,
-	trace_context, enqueued_at, run_after, started_at, finished_at, last_error`
+	trace_context, enqueued_at, run_after, started_at, finished_at, last_error, lease_expires_at`
 
 const enqueueSQL = `
 WITH inserted AS (
@@ -656,11 +656,15 @@ func (c *Client) scanJobs(rows pgx.Rows) ([]Job, error) {
 			startedAt  *time.Time
 			finishedAt *time.Time
 			lastError  *string
+			lease      *time.Time
 		)
 		if err := rows.Scan(&job.ID, &job.TargetID, &job.SerialKey, &job.Priority, &job.State,
 			&job.Attempt, &trace, &job.EnqueuedAt, &job.RunAfter,
-			&startedAt, &finishedAt, &lastError); err != nil {
+			&startedAt, &finishedAt, &lastError, &lease); err != nil {
 			return nil, err
+		}
+		if lease != nil {
+			job.LeaseExpiresAt = lease.UTC()
 		}
 		job.Kind = c.cfg.Kind
 		job.EnqueuedAt = job.EnqueuedAt.UTC()

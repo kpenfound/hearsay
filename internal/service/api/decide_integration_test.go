@@ -71,7 +71,7 @@ func newDecideWorld(t *testing.T, authority config.Authority) *decideWorld {
 		principal.Principal{ID: "boss", Kind: principal.KindAgent, Class: principal.ClassSteward, Grant: principal.Grant{Scopes: principal.AllScopes()}, TokenEnv: "HEARSAY_TEST_BOSS_TOKEN"},
 		principal.Principal{ID: "ana", Kind: principal.KindHuman, Grant: principal.Grant{Scopes: principal.SomeScopes("tracker:elsewhere")}, TokenEnv: "HEARSAY_TEST_ANA_TOKEN"})
 	d.repo.Authority = authority
-	calls, err := api.NewCalls(w.pool, d.repo, nil)
+	calls, err := trustedCalls(t, w.pool, d.repo, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -610,7 +610,7 @@ func (d *decideWorld) otherCall(t *testing.T, mcp bool, c who, name string, args
 
 func TestDecideReportsAnInternalFailureWithItsCode(t *testing.T) {
 	d := newDecideWorld(t, config.Authority{})
-	cases, err := api.NewCalls(txOnly{d.pool}, d.repo, nil)
+	cases, err := trustedCalls(t, txOnly{d.pool}, d.repo, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

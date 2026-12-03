@@ -21,6 +21,7 @@ import (
 	"github.com/kpenfound/hearsay/internal/config"
 	"github.com/kpenfound/hearsay/internal/config/configtest"
 	"github.com/kpenfound/hearsay/internal/connector"
+	"github.com/kpenfound/hearsay/internal/control/controltest"
 	"github.com/kpenfound/hearsay/internal/db/dbtest"
 	"github.com/kpenfound/hearsay/internal/l0"
 	"github.com/kpenfound/hearsay/internal/l1"
@@ -60,11 +61,15 @@ func repo(src string) config.Repo {
 
 func newWorld(t *testing.T) *world {
 	t.Helper()
+	return newWorldIn(t, dbtest.Pool(t))
+}
+
+func newWorldIn(t *testing.T, pool *pgxpool.Pool) *world {
+	t.Helper()
 	t.Setenv("HEARSAY_TEST_KYLE_TOKEN", "test-kyle-api-credential")
 	t.Setenv("HEARSAY_TEST_SAM_TOKEN", "test-sam-api-credential")
 	t.Setenv("HEARSAY_TEST_SHED_TOKEN", "test-shed-api-credential")
 	t.Setenv("HEARSAY_TEST_PEEK_TOKEN", "test-peek-api-credential")
-	pool := dbtest.Pool(t)
 	w := &world{src: dbtest.UniqueID(), pool: pool, client: client{credential: testCredential}}
 	w.project = "acme/" + w.src
 	w.scope = "tracker:" + w.src + ":" + w.project + "#12"
@@ -126,7 +131,7 @@ func newWorld(t *testing.T) *world {
 	stance(inherited, w.pr, "deploys go through the queue", 2, l2.TierInferred, l2.JudgementUnknown, public)
 	stance(hidden, w.secret, "we name them", 3, l2.TierInferred, l2.JudgementUnknown, private)
 
-	calls, err := api.NewCalls(pool, repo(w.src), nil)
+	calls, err := trustedCalls(t, pool, repo(w.src), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -589,7 +594,7 @@ func TestMCPSpeaksTheProtocol(t *testing.T) {
 func TestReadinessReportsAnObservedDatabaseFailure(t *testing.T) {
 	closed := dbtest.Pool(t)
 	closed.Close()
-	calls, err := api.NewCalls(closed, config.Repo{}, nil)
+	calls, err := trustedCalls(t, closed, config.Repo{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -622,7 +627,9 @@ func TestRunServesUntilCancelled(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- api.Run(ctx, &config.Config{}, api.Deps{Pool: pool, Listener: listener}) }()
+	go func() {
+		done <- api.Run(ctx, &config.Config{}, api.Deps{Control: controltest.Open(t), Pool: pool, Listener: listener})
+	}()
 
 	base := "http://" + listener.Addr().String()
 
@@ -885,7 +892,7 @@ func TestATopicIsContestedUntilAMergedPullRequestSettlesIt(t *testing.T) {
 	}
 	strict := repo(w.src)
 	strict.Authority = loaded.Authority
-	calls, err := api.NewCalls(w.pool, strict, nil)
+	calls, err := trustedCalls(t, w.pool, strict, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

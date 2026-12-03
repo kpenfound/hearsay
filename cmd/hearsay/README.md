@@ -162,6 +162,12 @@ candidates and pins, and the gestures in force the events made, which deleting
 them takes out of force. `--json` prints the same walk as a JSON object. The
 preview is the default and writes nothing.
 
+`--apply` also requires the private durable owner. Supply the client control
+settings (`--control-url`, `--deployment`, `--control-token-env`) used by the
+serving deployment. The command fences serving before Postgres deletion, and
+refuses unavailable or mismatched trust. The fence remains until the deletion
+lifecycle establishes safe local and authoritative completion.
+
 `--apply` deletes, and needs `--config` and `--principal <human-id>`, a human
 principal in that configuration. A missing flag, an unknown id or an agent is
 refused before the database is opened, and `--principal` without `--apply` is

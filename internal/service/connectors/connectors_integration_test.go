@@ -15,6 +15,7 @@ import (
 
 	"github.com/kpenfound/hearsay/internal/config"
 	"github.com/kpenfound/hearsay/internal/connector"
+	"github.com/kpenfound/hearsay/internal/control/controltest"
 	"github.com/kpenfound/hearsay/internal/db"
 	"github.com/kpenfound/hearsay/internal/db/dbtest"
 	"github.com/kpenfound/hearsay/internal/inbox"
@@ -49,7 +50,9 @@ func TestTheServiceIngestsIntoL0AndKeepsItsPosition(t *testing.T) {
 	src := connector.SourceConfig{ID: id, Type: connector.FakeType, Containers: []string{"C123"}, Refresh: time.Millisecond}
 	cfg := &config.Config{Repo: config.Repo{Sources: []connector.SourceConfig{src}}}
 	store := l0.New(pool)
-	cursors := l0.NewBackfillCursors(pool)
+	local := controltest.Open(t)
+	boundary := fixtureControl(t, cfg, local, pool, store)
+	cursors := connector.LocalCursors{Backend: local}
 
 	fake := connector.NewFake(src)
 	fake.Queue = []connector.Event{fake.NewEvent(connector.KindMessage, "m1", "polled")}
@@ -60,7 +63,7 @@ func TestTheServiceIngestsIntoL0AndKeepsItsPosition(t *testing.T) {
 	first := &pager{Fake: fake}
 
 	addr, stop := run(t, cfg, connectors.Deps{
-		Pool:     pool,
+		Pool: pool, Control: boundary,
 		Registry: fakeRegistry(t, map[string]connector.Connector{id: first}),
 	})
 
@@ -110,7 +113,7 @@ func TestTheServiceIngestsIntoL0AndKeepsItsPosition(t *testing.T) {
 	second := &pager{Fake: connector.NewFake(src)}
 	second.Pages = fake.Pages
 	addr, stop = run(t, cfg, connectors.Deps{
-		Pool:     pool,
+		Pool: pool, Control: boundary,
 		Registry: fakeRegistry(t, map[string]connector.Connector{id: second}),
 	})
 	poll.Until(t, "the restarted process to read the stored position", func() bool {

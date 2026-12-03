@@ -1,5 +1,5 @@
 // Package deletion expands operator selectors, walks their forward provenance,
-// applies a deletion, and reads the record of each one and what it rebuilt.
+// applies recoverable fenced deletions, and verifies authoritative and local cleanup.
 package deletion
 
 import (

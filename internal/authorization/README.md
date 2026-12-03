@@ -1,0 +1,185 @@
+# internal/authorization
+
+This package owns trusted security epochs and durable security scope fences on
+the connectors-owned local control boundary. All processes use the same
+`inbox.Backend`, directly in development all-mode or through the authenticated
+private client. No operation in this package opens Postgres. Initialization installs a startup
+fence, discovers retained pending source records and configured sources' owed
+resyncs, and binds them to recovery fences before it can establish serving trust.
+Use `WithSources` when constructing an authority that can initialize retained
+storage.
+
+A stamp identifies a configuration digest and security epoch. It is not a grant,
+an ACL graph, a content generation or a freshness timestamp. An authoritative
+authorized result can be reused only for the same operation, normalized arguments,
+authenticated human, authenticated agent, effective reach/class and session,
+under the same stamp. Missing permission or session proof requires an authorized
+authoritative read or refusal. The existing readers retain responsibility for
+requested and current revision ACLs, inherited container restrictions, hidden
+Work entities and session identity.
+
+## Serve a response
+
+Call `Snapshot` before an authoritative read or reusable response lookup.
+Pending fences or unavailable/mismatched trust refuse both paths. Keep the stamp
+with the authorized result. Immediately before transmitting a response or watch
+notification, call `Publish` with that stamp and retain its permit through the
+actual write and flush. Release only when that synchronous transmission has
+ended. A stamp checked before assembly does not reserve publication.
+
+`Begin` atomically advances the epoch and closes publication admission before
+waiting for prior transmissions. Deletion and policy admission also drain
+mutations. A security change becomes effective only after that drain succeeds.
+A response admitted first finishes before the change can become effective; a
+response arriving later is refused. Delayed or disconnected participants cannot
+publish with superseded authority.
+
+`Observe` cancels an active watch on an epoch change or lost private connectivity.
+Its stop function cancels and joins its goroutine. `Wait` observes durable state,
+so notifications can be lost without losing invalidation. Every publication still
+contacts the owner atomically. A long-poll message, local channel or unchecked TTL
+cannot authorize delivery. Reconnection requires a fresh trusted snapshot and
+reauthorization of the result.
+
+The current implementation conservatively refuses serving across the deployment
+while any scope fence remains pending. Fences carry source/container metadata for
+cleanup and diagnosis. Unproven source visibility may therefore temporarily refuse
+unrelated reads. Conversation ingestion has fixed owner/agent ACLs under the
+configuration digest and needs only deletion exclusion.
+
+## Admit and finish security mutations
+
+Retain a unique operation ID and call `Begin` before a security mutation.
+Interrupted admission leaves the fence pending; retry with the same ID.
+Completed IDs cannot be reused to admit another mutation. `Pending` supplies
+durable recovery obligations, without source payloads.
+
+Connector acceptance installs a fence before committing unproven source access.
+Admission reservations cover local append, and replay reservations cover the
+writer's actual Postgres transaction and durable local receipt outcome.
+Ordinary replay and acceptance cannot pass a deletion or policy fence.
+Admitted ingestion/source recovery may accept and replay under the still-pending
+deletion fences. Each accepted source mutation binds only its own fence to its
+receipt; it cannot complete an operator deletion or another source obligation.
+`MutateUnder` lets the responsible cleanup consumer work under its exact fences;
+other deletion/policy fences still refuse it.
+
+A returned callback with an uncertain transaction is marked finished but remains
+reserved. A successful retry of the same acceptance identity or receipt can
+retire these finished attempts. Replay must use the receipt-serialized
+`PostgresWriter`; its database receipt lock and ledger establish that an earlier
+uncertain attempt has finished before confirming the retry. A callback still
+running, or an acquisition whose response was lost before the caller obtained its
+permit, cannot be retired this way. Process failure and elapsed time never retire
+a reservation. Such uncertainty blocks effective revocation until the participant
+is known finished; restarting the owner preserves that exclusion.
+
+`Complete` requires the exact fence token, no outstanding reservations and
+transactionally checked durable completion evidence. The trusted caller owns
+the proof that every affected derived serving path has safe ACLs. Source outcomes
+do not retire fences. `Reconcile` records a resolved receipt and its durable binding;
+`CompleteResync` records an armed admission and exact settled local obligation.
+Both retain the serving fence, including across restart. Recording a source
+completion compares its evidence atomically with the exact pending fence.
+
+`SourceCompletions` lists these settled source obligations with their exact
+tokens, receipt sequences or resync generations. Before derived processing, select
+only the obligations belonging to the admitted ingestion/source work and persist
+them with `CaptureSources` under a unique retained boundary identity. Capture
+requires no outstanding mutation or publication reservations. The boundary binds
+the security epoch, configuration and selected tokens; retry returns that same
+boundary, and changing its selected tokens is refused. Later invalidations remain
+separate pending obligations.
+
+Capture establishes neither stage admission nor ACL safety. Authoritative
+reconciliation must verify the captured work's derived ACLs and current admitted
+processing evidence before retiring its exact tokens through `Complete`. A failed
+acceptance, interrupted stage, source callback, successful queue drain or completed
+content generation cannot establish that proof. Deletion has its own completion
+lifecycle and cannot be selected as settled source work.
+
+The connectors owner registers an authorization participant for two ordered
+assignments. After ingestion and all admitted source work, `capture_authorization`
+captures the exact settled tokens under the window identity. Only positively
+resolved receipts and settled resync obligations can enter that capture. An
+empty capture is durable too. Restart and repeated delivery reuse the capture;
+newer arrivals belong to a later capture.
+
+After assertion, `reconcile_authorization` reads every L1 document belonging to or
+citing the captured sources in a consistent authoritative transaction. Every
+served ACL grant must be covered by both the retained and current L0 revision's
+ACL. Missing provenance, retractions and stale public grants refuse completion.
+Container grants still require current container proof on reads. Topics, stances,
+aliases, Work discovery and bundle views use these current L1 guards. The check
+spans all derived document shapes, including sections and segments that retain
+older references. This verification reads ACLs and provenance, never source text,
+and does not repair or purge content.
+
+The verification transaction uses the shared commit reservation protocol and
+must finish before local retirement. A read-only assignment check, the current
+ownership fence and unchanged quiescent security state guard each retirement
+atomically. Only captured exact tokens retire. A new invalidation or reservation
+refuses remaining retirement; deletion and unsettled resync remain pending.
+Per-token completion records recover a partial retirement or lost response.
+Verification is repeated after an interrupted attempt. A failed verifier blocks
+the window and serving until admitted processing can establish safe ACLs.
+Quiet waits and an empty captured source set do not access Postgres.
+
+Distillation, assertion and hierarchy/follower stages use
+`service.GuardSecurityStage` because their writes can alter effective reach and
+visibility. The logical window/participant/stage fence survives failed execution.
+Only complete business evidence under the current assignment can retire it;
+assignment replacement races are checked in that same local transaction.
+Business transactions retain the control protocol's own ownership fencing.
+
+API and operator CLI deletion use `deletion.ApplyFenced`. A validated request is
+journaled locally before admission; its exact deletion fence spans authoritative
+redaction, rebuilds, replay and local cleanup. An interrupted request resumes in
+the admitted ingestion stage after earlier receipt attempts resolve. Source
+receipt deletion fences use that source's existing tombstone and revision rules.
+
+The authorization participant captures exact positively applied deletion tokens
+before derived work. After assertion it verifies current provenance ACLs, recorded
+rebuilds, outstanding jobs and deletion journal residue. It tombstones pending
+`audit` and `audit.*` records that name removed provenance. Pending conversation
+reposts of permanently deleted message artifacts and normalized events at an
+operator-deleted event identity receive a minimal deleted outcome, including
+records beyond the ingestion cutoff. Distinct future event revisions and
+unrelated queued work stay pending. Source-specific requests that remain beyond
+the ingestion cutoff defer deletion capture to a later admitted replay; completion
+cannot retire their deletion fence while those payloads await their source rules.
+Cleanup then compacts resolved local payloads.
+Only an unchanged security guard and current assignment/ownership
+can retire that captured set. Later deletions and unsettled source work stay
+pending. Lost responses and partial retirement reuse the retained capture and
+exact completed tokens. A database commit alone keeps serving denied.
+
+`MutateAt` supplies delayed audit and projection producers with a reservation
+bound to their original security stamp. Hold it through durable append or confirmed
+authoritative commit. A deletion drains admitted producers before becoming
+effective; a producer prepared under an earlier stamp cannot append or refresh
+afterward. Publish disposable results with `Publish` under their retained stamp.
+Downstream cache and watch consumers own eviction and buffered notification
+handling and must apply these guards before returning or publishing content.
+
+## Operate retained trust
+
+Authorization state shares the inbox's exclusive ownership, durable transactions,
+capacity limits and fail-closed storage behavior. Security reservations do not
+expire. Capacity exhaustion or an uncertain private operation refuses further
+protected work; never erase retained state to make it available.
+
+Supported security changes use the API/CLI deletion, source acceptance/resync and
+admitted processing paths. Configuration, principal membership, agent class/reach
+and policy are immutable within a running process. Their digest binds every
+private request and retained authority. A mismatched process cannot join.
+
+Direct database/configuration edits require stopping and draining all serving and
+mutation participants before the edit. Apply the change through the supported
+restart/invalidation procedure with one matching configuration on all processes.
+Retained inbox configuration mismatches refuse startup; preserve and reconcile
+pending work and trust state during a coordinated configuration migration.
+Do not restart a subset with another digest, silently create empty storage,
+advance a content generation, or clear security state by hand. An abandoned
+reservation requires proof that its holder can no longer transmit or commit and
+explicit recovery by the responsible lifecycle owner.

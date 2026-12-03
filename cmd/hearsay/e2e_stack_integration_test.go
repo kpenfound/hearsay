@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/kpenfound/hearsay/internal/telemetry/logtest"
+	"github.com/kpenfound/hearsay/internal/window"
 )
 
 const e2ePollEvery = 100 * time.Millisecond
@@ -58,7 +59,7 @@ func writeStackConfig(t *testing.T, text string) string {
 	return dir
 }
 
-func (r *e2eRun) startAll(dir string, probes ...string) (stop func(), distillerAddr, assertAddr string) {
+func (r *e2eRun) startAllWithClock(dir string, clock window.Clock, probes ...string) (stop func(), distillerAddr, assertAddr string) {
 	t := r.t
 	t.Helper()
 	distillerAddr, assertAddr = freeAddr(t), freeAddr(t)
@@ -71,7 +72,7 @@ func (r *e2eRun) startAll(dir string, probes ...string) (stop func(), distillerA
 	go func() {
 		done <- runAllWithClock(ctx, []string{"--config", dir, "--listen", r.hooks, "--api-listen", r.apiAddr,
 			"--data-dir", dataDir, "--data-retained", "--deployment", "e2e", "--control-listen", controlAddr,
-			"--inbox-outcome-retention", "87600h", "--distiller-listen", distillerAddr, "--assert-worker-listen", assertAddr, "--log-format", "json"}, io.Discard, r.stderr, &stackClock{now: time.Now()})
+			"--inbox-outcome-retention", "87600h", "--distiller-listen", distillerAddr, "--assert-worker-listen", assertAddr, "--log-format", "json"}, io.Discard, r.stderr, clock)
 	}()
 	stopped := false
 	stop = func() {
@@ -172,29 +173,35 @@ func serveModelStub(w http.ResponseWriter, r *http.Request, structured func(tool
 	})
 }
 
-type stackClock struct {
-	mu  sync.Mutex
-	now time.Time
+type admittedStackClock struct {
+	mu    sync.Mutex
+	now   time.Time
+	admit chan struct{}
 }
 
-func (c *stackClock) Now() time.Time {
+func (c *admittedStackClock) Now() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.now
 }
 
-func (c *stackClock) Wait(ctx context.Context, until time.Time) error {
-	timer := time.NewTimer(e2ePollEvery)
-	defer timer.Stop()
+func (c *admittedStackClock) Wait(ctx context.Context, until time.Time) error {
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-timer.C:
+	case <-c.admit:
+		c.mu.Lock()
+		if until.After(c.now) {
+			c.now = until
+		}
+		c.mu.Unlock()
+		return nil
 	}
-	c.mu.Lock()
-	if until.After(c.now) {
-		c.now = until
+}
+
+func (c *admittedStackClock) advance() {
+	select {
+	case c.admit <- struct{}{}:
+	default:
 	}
-	c.mu.Unlock()
-	return nil
 }

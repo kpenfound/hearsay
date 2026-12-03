@@ -107,7 +107,12 @@ func TestVaultServiceCollectsAndRetractsOnlyDuringSourceAdmission(t *testing.T) 
 	fault := &lostSourceResponse{Backend: store}
 	fault.accept.Store(true)
 	work, stop := launch(fault)
-	if err := work.source(t.Context(), 0); err == nil {
+	admit := func() error {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		return work.source(ctx, 0)
+	}
+	if err := admit(); err == nil {
 		t.Fatal("source admission ignored lost acceptance")
 	}
 	state, err := (connector.LocalCursors{Backend: store}).Load(t.Context(), source)
@@ -128,7 +133,7 @@ func TestVaultServiceCollectsAndRetractsOnlyDuringSourceAdmission(t *testing.T) 
 	if err != nil || !result.Complete() {
 		t.Fatalf("accepted vault recovery = %+v, %v", result, err)
 	}
-	if err := work.source(t.Context(), 0); err != nil {
+	if err := admit(); err != nil {
 		t.Fatal(err)
 	}
 	documents, err := l0.New(pool).Documents(t.Context(), source)
@@ -150,7 +155,7 @@ func TestVaultServiceCollectsAndRetractsOnlyDuringSourceAdmission(t *testing.T) 
 	if queries, connections := observer.queries.Load()-beforeQueries, observer.connections.Load()-beforeConnections; queries != 0 || connections != 0 {
 		t.Fatalf("filesystem change caused idle Postgres activity: %d queries, %d connections", queries, connections)
 	}
-	if err := work.source(t.Context(), 0); err != nil {
+	if err := admit(); err != nil {
 		t.Fatal(err)
 	}
 	documents, err = l0.New(pool).Documents(t.Context(), source)

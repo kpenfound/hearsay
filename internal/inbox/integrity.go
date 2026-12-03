@@ -55,7 +55,7 @@ func validate(tx *bolt.Tx) error {
 		if err := decode(tx.Bucket([]byte("identities")).Get(idKey(r.AppendRequest)), &id); err != nil {
 			return err
 		}
-		if id.Expired || id.Receipt != r.Receipt || id.Hash != payloadHash(r.Payload) {
+		if id.Expired || id.Receipt != r.Receipt || (!r.Redacted && id.Hash != payloadHash(r.Payload)) || (r.Redacted && (len(r.Payload) != 0 || !r.Outcome.Resolved())) {
 			return invalid()
 		}
 		back := tx.Bucket([]byte("receipts")).Get([]byte(r.Receipt.ID))

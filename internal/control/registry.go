@@ -27,7 +27,7 @@ type Participant struct {
 // are supported. A name may participate in several stages.
 func Register(ctx context.Context, backend inbox.Backend, participant Participant) error {
 	if participant.Name == "" || len(participant.Name) > 128 ||
-		!slices.Contains([]Stage{Sources, Ingest, Distill, Assert, Housekeeping, Projection}, participant.Stage) {
+		!slices.Contains([]Stage{Sources, Ingest, CaptureAuthorization, Distill, Assert, ReconcileAuthorization, Housekeeping, Projection}, participant.Stage) {
 		return fmt.Errorf("registering window participant: %w", inbox.ErrInvalid)
 	}
 	for {

@@ -12,7 +12,6 @@ import (
 
 	"github.com/kpenfound/hearsay/internal/l2"
 	"github.com/kpenfound/hearsay/internal/queue"
-	"github.com/kpenfound/hearsay/internal/service/distiller"
 )
 
 // A deletion's rebuild status.
@@ -195,7 +194,7 @@ func status(ctx context.Context, tx pgx.Tx, docs []Rebuilt) (string, error) {
 		}
 		ids[i] = d.ID
 	}
-	distilling, err := queue.Unfinished(ctx, tx, distiller.JobKind(), ids)
+	distilling, err := queue.Unfinished(ctx, tx, queue.Kind{Name: "distill"}, ids)
 	if err != nil {
 		return "", err
 	}

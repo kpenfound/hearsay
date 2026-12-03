@@ -63,6 +63,7 @@ type Record struct {
 	AppendRequest
 	AcceptedAt time.Time `json:"accepted_at"`
 	UpdatedAt  time.Time `json:"updated_at"`
+	Redacted   bool      `json:"redacted,omitempty"`
 	Outcome    Outcome   `json:"outcome"`
 }
 
@@ -72,8 +73,10 @@ type State struct {
 	Data    []byte `json:"data"`
 }
 
-// Change compares the current version (zero means absent) before replacing a value.
+// Change compares the current version (zero means absent) before an optional replacement.
 type Change struct {
+	// CheckOnly compares the version without modifying the value or advancing its version.
+	CheckOnly bool   `json:"check_only,omitempty"`
 	Namespace string `json:"namespace"`
 	Key       string `json:"key"`
 	Expected  uint64 `json:"expected"`
@@ -127,6 +130,7 @@ type Backend interface {
 	ReleaseCommit(context.Context, CommitPermit) error
 	AcquireFence(context.Context, string) (uint64, error)
 	Prune(context.Context, time.Time) (int, error)
+	Compact(context.Context, Batch, uint64) (int, error)
 	Stats(context.Context) (Stats, error)
 }
 

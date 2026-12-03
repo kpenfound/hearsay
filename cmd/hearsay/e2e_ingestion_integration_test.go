@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/kpenfound/hearsay/internal/authorization"
 	"github.com/kpenfound/hearsay/internal/config"
 	"github.com/kpenfound/hearsay/internal/connector"
 	"github.com/kpenfound/hearsay/internal/connector/ingress"
@@ -50,7 +51,12 @@ func (r *e2eRun) ingestion(dir, database string) *ingress.Drainer {
 	writer := &ingress.PostgresWriter{Pool: pool, Replay: func(ctx context.Context, tx pgx.Tx, _ string, env ingress.Envelope) (inbox.Outcome, error) {
 		return runtime.ReplayAccepted(ctx, l0.New(tx), env.Source, env.Caller, env.Payload)
 	}}
-	return &ingress.Drainer{Backend: backend, Writer: writer}
+	digest, err := repo.SecurityDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	safety := authorization.Authority{Backend: backend, Digest: digest}.WithSources(repo.Sources)
+	return &ingress.Drainer{Backend: backend, Writer: writer, Guard: safety.ReplayGuard, Reconcile: safety.Reconcile}
 }
 
 func (r *e2eRun) drain(drainer *ingress.Drainer, window string) {

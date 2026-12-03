@@ -14,7 +14,7 @@ import (
 	"github.com/kpenfound/hearsay/internal/inbox"
 )
 
-var stages = []control.Stage{control.Ingest, control.Sources, control.Distill, control.Assert, control.Housekeeping, control.Projection}
+var stages = []control.Stage{control.Ingest, control.Sources, control.CaptureAuthorization, control.Distill, control.Assert, control.ReconcileAuthorization, control.Housekeeping, control.Projection}
 
 // Coordinator runs only beside the exclusive inbox owner. Each Run acquires a
 // new local fence; workers use that fence at their business commit boundaries.

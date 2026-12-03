@@ -20,9 +20,11 @@ const EventKind = "ingest.event"
 
 // Envelope keeps authenticated attribution with the accepted source payload.
 type Envelope struct {
-	Source  string          `json:"source"`
-	Caller  string          `json:"caller"`
-	Payload json.RawMessage `json:"payload"`
+	Kind     string          `json:"kind,omitempty"`
+	Identity string          `json:"identity,omitempty"`
+	Source   string          `json:"source"`
+	Caller   string          `json:"caller"`
+	Payload  json.RawMessage `json:"payload"`
 }
 
 // AdmissionGuard fences security-sensitive acceptance through the local commit.
@@ -60,7 +62,7 @@ func (a *Adapter) Accept(ctx context.Context, caller, identity string, payload [
 	if err := a.Validate(caller, payload); err != nil {
 		return inbox.Receipt{}, fmt.Errorf("validating source work: %w", err)
 	}
-	raw, err := json.Marshal(Envelope{Source: a.Source, Caller: caller, Payload: payload})
+	raw, err := json.Marshal(Envelope{Kind: a.Kind, Identity: identity, Source: a.Source, Caller: caller, Payload: payload})
 	if err != nil {
 		return inbox.Receipt{}, fmt.Errorf("encoding source work: %w", err)
 	}
@@ -72,7 +74,7 @@ func (a *Adapter) Accept(ctx context.Context, caller, identity string, payload [
 	}
 	var receipt inbox.Receipt
 	if a.Guard != nil {
-		receipt, err = a.Guard(ctx, Envelope{Source: a.Source, Caller: caller, Payload: payload}, appendWork)
+		receipt, err = a.Guard(ctx, Envelope{Kind: a.Kind, Identity: identity, Source: a.Source, Caller: caller, Payload: payload}, appendWork)
 	} else {
 		receipt, err = appendWork(ctx)
 	}
@@ -136,6 +138,12 @@ func Decode(record inbox.Record) (Envelope, error) {
 	}
 	if env.Source == "" || env.Caller == "" || record.Owner != Owner(env.Source, env.Caller) {
 		return Envelope{}, errors.New("accepted work has invalid attribution")
+	}
+	if env.Kind == "" {
+		env.Kind = record.Kind
+	}
+	if env.Identity == "" {
+		env.Identity = record.Identity
 	}
 	return env, nil
 }

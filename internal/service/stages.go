@@ -21,6 +21,8 @@ func (r *Readiness) ObserveStage(handle control.StageHandler) control.StageHandl
 			reason = db.Assertion
 		case control.Housekeeping:
 			reason = db.Housekeeping
+		case control.CaptureAuthorization, control.ReconcileAuthorization:
+			reason = db.Authorization
 		case control.Projection:
 			reason = db.Projection
 		}

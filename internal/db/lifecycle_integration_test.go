@@ -108,7 +108,7 @@ func TestOperationReasonsAndDedicatedConnections(t *testing.T) {
 	if activity.Snapshot().Reasons[db.Startup].Queries == 0 {
 		t.Fatal("startup validation is not accounted")
 	}
-	for _, reason := range []db.WakeReason{db.Ingestion, db.Distillation, db.Assertion, db.Housekeeping, db.Projection, db.Demand, db.Diagnostic, db.OwnershipRecovery} {
+	for _, reason := range []db.WakeReason{db.Ingestion, db.Distillation, db.Assertion, db.Housekeeping, db.Projection, db.Authorization, db.Demand, db.Diagnostic, db.OwnershipRecovery} {
 		t.Run(string(reason), func(t *testing.T) {
 			before := activity.Snapshot()
 			ctx := db.WithWake(t.Context(), reason)

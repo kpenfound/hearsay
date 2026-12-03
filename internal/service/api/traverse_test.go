@@ -29,7 +29,7 @@ func (traverseReaderRows) Err() error { return nil }
 
 func TestTraverseInvalidCallsAreBadRequests(t *testing.T) {
 	t.Setenv("HEARSAY_TRAVERSE_READER", "test-reader-credential")
-	calls, err := api.NewCalls(traverseReaderDB{}, config.Repo{Principals: []principal.Principal{{ID: "reader", Kind: principal.KindHuman, TokenEnv: "HEARSAY_TRAVERSE_READER", Grant: principal.Grant{Scopes: principal.AllScopes()}}}}, nil)
+	calls, err := trustedCalls(t, traverseReaderDB{}, config.Repo{Principals: []principal.Principal{{ID: "reader", Kind: principal.KindHuman, TokenEnv: "HEARSAY_TRAVERSE_READER", Grant: principal.Grant{Scopes: principal.AllScopes()}}}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

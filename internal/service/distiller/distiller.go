@@ -155,28 +155,31 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 	return service.RunAll(ctx, map[string]service.RunFunc{
 		"probes": probes,
 		"stages": func(ctx context.Context) error {
-			return control.RunParticipant(ctx, deps.Control, Name, []control.Stage{control.Distill, control.Housekeeping},
-				local.ObserveStage(func(ctx context.Context, a control.Assignment) (control.StageResult, error) {
-					if a.Stage == control.Housekeeping {
-						jobs, err := worker.Maintain(ctx)
-						return stageResult(Progress{}, jobs), err
+			handle, err := service.GuardSecurityStage(ctx, cfg.Repo, deps.Control, func(ctx context.Context, a control.Assignment) (control.StageResult, error) {
+				if a.Stage == control.Housekeeping {
+					jobs, err := worker.Maintain(ctx)
+					return stageResult(Progress{}, jobs), err
+				}
+				var progress Progress
+				for {
+					batch, err := pump.Once(ctx)
+					if err != nil {
+						return stageResult(progress, queue.DrainResult{}), err
 					}
-					var progress Progress
-					for {
-						batch, err := pump.Once(ctx)
-						if err != nil {
-							return stageResult(progress, queue.DrainResult{}), err
-						}
-						progress.Events += batch.Events
-						progress.Jobs += batch.Jobs
-						progress.Cursor = batch.Cursor
-						if batch.Events < pump.opts.Batch {
-							break
-						}
+					progress.Events += batch.Events
+					progress.Jobs += batch.Jobs
+					progress.Cursor = batch.Cursor
+					if batch.Events < pump.opts.Batch {
+						break
 					}
-					jobs, err := worker.Drain(ctx)
-					return stageResult(progress, jobs), err
-				}))
+				}
+				jobs, err := worker.Drain(ctx)
+				return stageResult(progress, jobs), err
+			})
+			if err != nil {
+				return err
+			}
+			return control.RunParticipant(ctx, deps.Control, Name, []control.Stage{control.Distill, control.Housekeeping}, local.ObserveStage(handle))
 		},
 	})
 }

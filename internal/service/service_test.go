@@ -19,13 +19,14 @@ import (
 func TestTheServicesWithDependenciesRefuseToRunWithoutThem(t *testing.T) {
 	cfg := config.Default()
 	tests := []struct {
-		name string
-		run  service.RunFunc
+		name    string
+		run     service.RunFunc
+		missing string
 	}{
-		{distiller.Name, func(ctx context.Context) error { return distiller.Run(ctx, &cfg, distiller.Deps{}) }},
-		{assertworker.Name, func(ctx context.Context) error { return assertworker.Run(ctx, &cfg, assertworker.Deps{}) }},
-		{connectors.Name, func(ctx context.Context) error { return connectors.Run(ctx, &cfg, connectors.Deps{}) }},
-		{api.Name, func(ctx context.Context) error { return api.Run(ctx, &cfg, api.Deps{}) }},
+		{distiller.Name, func(ctx context.Context) error { return distiller.Run(ctx, &cfg, distiller.Deps{}) }, "database"},
+		{assertworker.Name, func(ctx context.Context) error { return assertworker.Run(ctx, &cfg, assertworker.Deps{}) }, "database"},
+		{connectors.Name, func(ctx context.Context) error { return connectors.Run(ctx, &cfg, connectors.Deps{}) }, "authorization"},
+		{api.Name, func(ctx context.Context) error { return api.Run(ctx, &cfg, api.Deps{}) }, "database"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -33,7 +34,7 @@ func TestTheServicesWithDependenciesRefuseToRunWithoutThem(t *testing.T) {
 			if err == nil {
 				t.Fatal("Run() with no dependencies = nil, want an error")
 			}
-			if !strings.Contains(err.Error(), "database") {
+			if !strings.Contains(err.Error(), tt.missing) {
 				t.Errorf("Run() with no dependencies = %v, want it to say what is missing", err)
 			}
 		})

@@ -10,7 +10,7 @@ waits for it to finish, then calls `Close` to release the file lock.
 
 Requests are POSTs to `/private/v1`. They require a bearer credential of at least
 32 bytes and matching `X-Hearsay-Protocol`, `X-Hearsay-Deployment` and
-`X-Hearsay-Config` headers. Version 2 refuses incompatible peers before dispatch.
+`X-Hearsay-Config` headers. Version 3 refuses incompatible peers before dispatch.
 Each request is bounded to at most 16 MiB; individual inbox payload/state limits
 also apply. Requests and state waits have a 30-second server deadline. An idle
 client may reconnect and wait after its last observed version; all messages are
@@ -54,6 +54,11 @@ The storage owner checks the token in the committing transaction. A worker must
 also use the coordinating service's fence at its business write boundary; local
 state fencing alone cannot fence a Postgres mutation. Window ordering and leader
 recovery are the coordinator's responsibility.
+
+Service-only `Compact` applies deletion's local cleanup with transactional state
+and ownership guards. Restricted producer credentials cannot compact or inspect
+other owners' records. Compaction retains receipt outcomes and identity hashes;
+resolved payload bytes may be absent from a lookup.
 
 `Stats` exposes sequence, pending depth, oldest pending timestamp, retryable count,
 logical bytes and current fence. Storage and capacity failures return typed errors;
@@ -167,7 +172,28 @@ remain charged to the local storage budget until the next ownership/assignment
 transition; unresolved identities never expire. Ownership fencing is independent
 of authorization/deletion scope fencing and does not replace those guards.
 
-All service binaries in a deployment use protocol version 2. Drain and stop old
+All service binaries in a deployment use protocol version 3. Drain and stop old
 participants before changing the owner or protocol version, then start matching
 clients. An incompatible client is refused before dispatch; a rolling mixture of
 commit protocols is unsupported.
+## Fence security changes
+
+The authorization authority uses durable epochs, scope fences and response
+reservations over this private boundary. Every protected response contacts the
+owner before transmission and retains exclusion through its write and flush.
+An invalidation subscription is an eviction signal; it cannot grant access.
+Version checks with `inbox.Change.CheckOnly` participate atomically without
+advancing another protocol's state version. The security contract and completion
+requirements are in [the authorization package](../authorization/README.md).
+
+All serving, source and worker processes must use the same protocol and
+configuration. Stop and drain serving participants during a rollout; mixed
+protocol peers are refused. Retained security catch-up precedes serving after
+initialization. Never bypass a pending fence with an authoritative database read.
+
+The coordinator admits `capture_authorization` after sources and before distillation,
+and `reconcile_authorization` after assertion. The connectors owner registers the
+required authorization participant before starting the coordinator. These use
+the same durable assignments, authenticated transport, execution cancellation,
+and authoritative commit reservations as other stages. Reconciliation verifies
+current source provenance; a completion marker alone never proves ACL safety.

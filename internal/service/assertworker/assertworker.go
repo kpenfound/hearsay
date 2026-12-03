@@ -153,42 +153,45 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 	return service.RunAll(ctx, map[string]service.RunFunc{
 		"probes": probes,
 		"stages": func(ctx context.Context) error {
-			return control.RunParticipant(ctx, deps.Control, Name, []control.Stage{control.Assert, control.Housekeeping},
-				local.ObserveStage(func(ctx context.Context, assignment control.Assignment) (control.StageResult, error) {
-					evidence := StageEvidence{Followers: map[string]int{}}
-					if assignment.Stage == control.Housekeeping {
-						jobs, err := worker.Maintain(ctx)
-						evidence.Jobs = jobs
-						return evidence.result(), err
-					}
-					entities, err := SeedEntities(ctx, deps.Pool, cfg.Repo, deps.Repos)
-					if err != nil {
-						return evidence.result(), err
-					}
-					evidence.Entities = entities
-					for _, follower := range []struct {
-						name string
-						once func(context.Context) (int, error)
-					}{{"hierarchy", follower.Once}, {"gestures", gestures.Once}, {"commands", commands.Once}} {
-						for {
-							n, err := follower.once(ctx)
-							if err != nil {
-								return evidence.result(), err
-							}
-							evidence.Followers[follower.name] += n
-							if n == 0 {
-								break
-							}
+			handle, err := service.GuardSecurityStage(ctx, cfg.Repo, deps.Control, func(ctx context.Context, assignment control.Assignment) (control.StageResult, error) {
+				evidence := StageEvidence{Followers: map[string]int{}}
+				if assignment.Stage == control.Housekeeping {
+					jobs, err := worker.Maintain(ctx)
+					evidence.Jobs = jobs
+					return evidence.result(), err
+				}
+				entities, err := SeedEntities(ctx, deps.Pool, cfg.Repo, deps.Repos)
+				if err != nil {
+					return evidence.result(), err
+				}
+				evidence.Entities = entities
+				for _, follower := range []struct {
+					name string
+					once func(context.Context) (int, error)
+				}{{"hierarchy", follower.Once}, {"gestures", gestures.Once}, {"commands", commands.Once}} {
+					for {
+						n, err := follower.once(ctx)
+						if err != nil {
+							return evidence.result(), err
+						}
+						evidence.Followers[follower.name] += n
+						if n == 0 {
+							break
 						}
 					}
-					enqueued, err := Sweep(ctx, deps.Pool, cfg.Repo)
-					evidence.Swept = enqueued
-					if err != nil {
-						return evidence.result(), err
-					}
-					evidence.Jobs, err = worker.Drain(ctx)
+				}
+				enqueued, err := Sweep(ctx, deps.Pool, cfg.Repo)
+				evidence.Swept = enqueued
+				if err != nil {
 					return evidence.result(), err
-				}))
+				}
+				evidence.Jobs, err = worker.Drain(ctx)
+				return evidence.result(), err
+			})
+			if err != nil {
+				return err
+			}
+			return control.RunParticipant(ctx, deps.Control, Name, []control.Stage{control.Assert, control.Housekeeping}, local.ObserveStage(handle))
 		},
 	})
 }

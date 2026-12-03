@@ -322,7 +322,7 @@ func (s *Store) Accept(ctx context.Context, batch Batch) (BatchResult, error) {
 		return err
 	}
 	var err error
-	if slices.ContainsFunc(batch.Changes, func(c Change) bool { return c.Namespace == AssignmentNamespace }) {
+	if slices.ContainsFunc(batch.Changes, func(c Change) bool { return c.Namespace == AssignmentNamespace && !c.CheckOnly }) {
 		err = s.transition(ctx, func(tx *bolt.Tx) (bool, error) {
 			if batch.Fence != 0 && number(tx, "fence") != batch.Fence {
 				return false, ErrFenced
@@ -375,6 +375,13 @@ func (s *Store) accept(tx *bolt.Tx, batch Batch) (BatchResult, error) {
 		}
 		if current.Version != c.Expected {
 			return out, ErrConflict
+		}
+		if c.CheckOnly {
+			if len(c.Data) != 0 {
+				return out, ErrInvalid
+			}
+			out.Versions = append(out.Versions, current.Version)
+			continue
 		}
 		if current.Version == ^uint64(0) {
 			return out, ErrCapacity
@@ -554,6 +561,9 @@ func (s *Store) RecordOutcome(ctx context.Context, req OutcomeRequest) error {
 			}
 		}
 		r.Outcome, r.UpdatedAt = o, time.Now().UTC()
+		if o.Status == Terminal && o.Code == "deleted" {
+			r.Payload, r.Redacted = nil, true
+		}
 		return putJSON(b, key, r)
 	})
 }

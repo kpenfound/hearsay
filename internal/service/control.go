@@ -28,9 +28,9 @@ func OpenControl(ctx context.Context, cfg *config.Config, canOwn bool) (inbox.Ba
 	if len(token) < 32 {
 		return nil, nil, fmt.Errorf("private control credential environment %q must contain at least 32 bytes", c.TokenEnv)
 	}
-	digest := cfg.Repo.Digest
-	if digest == "" {
-		digest = "unconfigured"
+	digest, err := cfg.Repo.SecurityDigest()
+	if err != nil {
+		return nil, nil, err
 	}
 	if c.Mode == "client" {
 		client, err := control.NewClient(c.URL, token, control.Identity{Deployment: c.Deployment, ConfigDigest: digest})

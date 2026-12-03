@@ -18,8 +18,11 @@ Stages run consecutively without another cadence delay:
 2. Registered source participants perform admitted authoritative collection,
    exposure discovery and resync. Emissions use synchronous receipt replay;
    unrelated arrivals above the cutoff remain queued.
-3. Distiller drains its feed and jobs.
-4. Assertion worker drains its followers and jobs.
+3. The registered authorization participant durably captures exact settled source
+   obligations, then the distiller drains its feed and jobs.
+4. Assertion worker drains its followers and jobs, then the authorization
+   participant verifies current derived ACL provenance before retiring captured
+   source fences. Failure retains denial and blocks the window.
 5. Both workers complete housekeeping, followed by local inbox retention.
 6. Registered projections prepare bounded disposable data. One local transaction
    publishes the completed generation and marks the window complete.

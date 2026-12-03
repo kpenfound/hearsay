@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/kpenfound/hearsay/internal/authorization"
 	"github.com/kpenfound/hearsay/internal/bundle"
 	"github.com/kpenfound/hearsay/internal/config"
 	"github.com/kpenfound/hearsay/internal/connector"
@@ -98,6 +99,7 @@ type Tool struct {
 // interface serves verbatim. That is what makes the same request over MCP and
 // HTTP byte-identical — there is one encoding, and it happens here.
 type Calls struct {
+	security             *authorization.Authority
 	db                   DB
 	docs                 *l1.Store
 	events               *l0.Store
@@ -215,13 +217,50 @@ func Tools() []Tool {
 }
 
 // Call runs one call for a caller and returns what every interface serves. A
-// failure is always an [*Error].
+// failure is always an [*Error]. Protected calls require WithAuthorization.
 func (c *Calls) Call(ctx context.Context, caller Caller, name string, args json.RawMessage) ([]byte, error) {
 	i := slices.IndexFunc(calls, func(k call) bool { return k.tool.Name == name })
 	if i < 0 {
 		return nil, fail(http.StatusNotFound, "no such call %q", name)
 	}
+	if c.security == nil {
+		return nil, errAuthority
+	}
+	var stamp authorization.Stamp
+	if c.security != nil && name != "delete" {
+		var err error
+		stamp, err = c.security.Snapshot(ctx)
+		if err != nil {
+			return nil, errAuthority
+		}
+	}
+	if name == "delete" {
+		var err error
+		stamp, err = c.security.DeletionStamp(ctx)
+		if err != nil {
+			return nil, errAuthority
+		}
+		if caller.Session != "" {
+			if _, err := c.security.Snapshot(ctx); err != nil {
+				return nil, errAuthority
+			}
+		}
+	}
+	marker, ok := ctx.Value(responseKey{}).(*responseStamp)
+	if !ok {
+		marker = &responseStamp{}
+		ctx = context.WithValue(ctx, responseKey{}, marker)
+	}
+	marker.stamp = stamp
+	if c.security != nil && name == "watch" {
+		var stop func()
+		ctx, stop = c.security.Observe(ctx, stamp)
+		defer stop()
+	}
 	reader, err := c.readerFor(ctx, caller)
+	if errors.Is(context.Cause(ctx), authorization.ErrUnsafe) {
+		return nil, errAuthority
+	}
 	if err != nil {
 		var e *Error
 		if errors.As(err, &e) {
@@ -241,6 +280,9 @@ func (c *Calls) Call(ctx context.Context, caller Caller, name string, args json.
 		args = json.RawMessage(`{}`)
 	}
 	result, err := calls[i].run(ctx, c, caller, reader, args)
+	if errors.Is(context.Cause(ctx), authorization.ErrUnsafe) {
+		return nil, errAuthority
+	}
 	if caller.Session != "" && isHandleCall(name) {
 		if auditErr := c.auditHandle(ctx, caller, reader, name, args, result, err); auditErr != nil {
 			telemetry.Logger(ctx).ErrorContext(ctx, "handle audit failed", "call", name, "error", auditErr)
@@ -254,6 +296,21 @@ func (c *Calls) Call(ctx context.Context, caller Caller, name string, args json.
 		}
 		telemetry.Logger(ctx).ErrorContext(ctx, "call failed", "call", name, "principal", caller.Principal, "agent", caller.Agent, "error", err)
 		return nil, errInternal
+	}
+	if name == "delete" {
+		current, err := c.security.DeletionStamp(ctx)
+		if err != nil || current != marker.stamp {
+			return nil, errAuthority
+		}
+	}
+	if c.security != nil && name != "delete" {
+		current, err := c.security.Snapshot(ctx)
+		if err != nil || current != stamp {
+			return nil, errAuthority
+		}
+		if marker, ok := ctx.Value(responseKey{}).(*responseStamp); ok {
+			marker.stamp = stamp
+		}
 	}
 	if raw, ok := result.([]byte); ok {
 		return raw, nil

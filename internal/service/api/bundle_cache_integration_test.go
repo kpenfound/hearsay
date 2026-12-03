@@ -29,7 +29,7 @@ func TestBundleCacheFollowsCallInputsAndLayerWrites(t *testing.T) {
 		{ID: "sam", Kind: principal.KindHuman, Grant: principal.Grant{Scopes: principal.AllScopes()}, TokenEnv: "CACHE_TEST_SAM"},
 		{ID: "shed", Kind: principal.KindAgent, Class: principal.ClassWorker, Grant: principal.Grant{Scopes: principal.AllScopes()}, TokenEnv: "CACHE_TEST_SHED"},
 	}}
-	calls, err := NewCalls(pool, repo, nil)
+	calls, err := trustedLocalCalls(t, pool, repo, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +70,7 @@ func TestBundleCacheFollowsCallInputsAndLayerWrites(t *testing.T) {
 	if &first[0] != &second[0] {
 		t.Fatal("second request did not reuse the cached encoding")
 	}
-	fresh, err := NewCalls(pool, repo, nil)
+	fresh, err := trustedLocalCalls(t, pool, repo, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

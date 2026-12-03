@@ -402,7 +402,7 @@ func TestCoverageOverHTTPAndMCPAndItsRefusals(t *testing.T) {
 	c.postAll(t, c.rec.Messages)
 	c.publish(t, c.base())
 	var embeds atomic.Int64
-	calls, err := api.NewCalls(c.pool, repo(c.src), countingEmbedder{&embeds})
+	calls, err := trustedCalls(t, c.pool, repo(c.src), countingEmbedder{&embeds})
 	if err != nil {
 		t.Fatal(err)
 	}

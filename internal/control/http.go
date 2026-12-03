@@ -192,6 +192,8 @@ func dispatch(ctx context.Context, b inbox.Backend, r request) (any, error) {
 		return nil, b.ReleaseCommit(ctx, r.Permit)
 	case "fence":
 		return b.AcquireFence(ctx, r.Key)
+	case "compact":
+		return b.Compact(ctx, r.Batch, r.Cutoff)
 	case "prune":
 		return b.Prune(ctx, r.Now)
 	case "stats":

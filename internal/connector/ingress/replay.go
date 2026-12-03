@@ -71,9 +71,11 @@ type ReplayGuard func(context.Context, inbox.Record, func(context.Context) error
 
 // Drainer replays ingestion records in sequence order through a fixed durable cutoff.
 type Drainer struct {
-	Backend inbox.Backend
-	Writer  Writer
-	Guard   ReplayGuard
+	// Reconcile checks durable security completion before admitting a replay pass.
+	Reconcile func(context.Context) error
+	Backend   inbox.Backend
+	Writer    Writer
+	Guard     ReplayGuard
 }
 
 // DrainResult reports this pass's confirmed outcomes and the remaining barrier.
@@ -93,6 +95,11 @@ func (r DrainResult) Complete() bool { return r.Verified && r.Unresolved == 0 }
 // It never infers completion from a retryable failure or from a partially read page.
 func (d *Drainer) DrainThrough(ctx context.Context, cutoff, fence uint64) (DrainResult, error) {
 	result := DrainResult{Cutoff: cutoff, Unresolved: 1}
+	if d.Reconcile != nil {
+		if err := d.Reconcile(ctx); err != nil {
+			return result, err
+		}
+	}
 	var after uint64
 	var failure error
 	for {

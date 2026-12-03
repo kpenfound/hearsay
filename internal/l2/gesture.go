@@ -688,9 +688,9 @@ func lockPins(ctx context.Context, q Querier) error {
 }
 
 // HoldPins takes the pin lock on a connection until the returned function
-// lets it go. An operator deletion takes it before it begins its transaction,
-// whose snapshot then already sees every gesture recorded before it, and
-// calls [Store.ResyncDeletedPins] in it. Letting go closes a connection that
+// lets it go. An operator deletion holds it across its provenance walk and
+// calls [Store.ResyncDeletedPins] after authoritative redaction. The walk uses
+// current committed state after this exclusion. Letting go closes a connection that
 // cannot unlock, so that no lock goes back into the pool.
 func HoldPins(ctx context.Context, conn *pgxpool.Conn) (func(), error) {
 	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock($1)`, pinLock); err != nil {

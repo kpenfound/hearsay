@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -22,12 +23,15 @@ import (
 	"github.com/kpenfound/hearsay/internal/bundle"
 	"github.com/kpenfound/hearsay/internal/config"
 	"github.com/kpenfound/hearsay/internal/connector/push"
+	"github.com/kpenfound/hearsay/internal/db"
 	"github.com/kpenfound/hearsay/internal/db/dbtest"
 	"github.com/kpenfound/hearsay/internal/inbox"
+	"github.com/kpenfound/hearsay/internal/l0"
 	"github.com/kpenfound/hearsay/internal/l1"
 	"github.com/kpenfound/hearsay/internal/l3"
 	"github.com/kpenfound/hearsay/internal/service/api"
 	"github.com/kpenfound/hearsay/internal/telemetry/logtest"
+	"github.com/kpenfound/hearsay/internal/window"
 )
 
 type modelStub struct {
@@ -274,8 +278,29 @@ func TestWorkRecordsEndToEnd(t *testing.T) {
 	t.Setenv("HEARSAY_DISTILL_QUIET", "0")
 
 	r := newE2ERun(t, tokens)
-	stop, _, _ := r.startAll(dir, "/healthz")
+	clock := &admittedStackClock{now: time.Now(), admit: make(chan struct{})}
+	stop, _, _ := r.startAllWithClock(dir, clock, "/healthz")
 	drainer := r.ingestion(dir, database)
+	pool, err := db.Connect(t.Context(), database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	prior, err := pool.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = prior.Rollback(context.WithoutCancel(t.Context())) }()
+	if _, err := prior.Exec(t.Context(), `SELECT pg_current_xact_id()`); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		r.recordFailureState(drainer.Backend, dir, database, clock)
+		stop()
+		if t.Failed() {
+			t.Logf("hearsay all log:\n%s", r.stderr.String())
+		}
+	}()
 
 	container := "not detected as a container"
 	for _, marker := range []string{"/.dockerenv", "/run/.containerenv"} {
@@ -305,7 +330,13 @@ func TestWorkRecordsEndToEnd(t *testing.T) {
 	r.must("projects", map[string]any{"kind": "decision", "project": project, "workstream": stream, "decision": "assume-2", "outcome": "Assume a retry cap of four, pending the sealed spec.", "decider": "chief_of_staff", "supersedes": "assume-1", "created_at": ts(7), "updated_at": ts(7)})
 	lastReceipt := r.must("projects", map[string]any{"kind": "decision", "project": project, "workstream": stream, "decision": "relay-1", "outcome": "Relayed: the owner wants jitter on every retry.", "decider": "owner", "author": "kyle", "created_at": ts(8), "updated_at": ts(8)})
 
+	if status := r.receipt("projects", lastReceipt.ID); status.Status != inbox.Pending {
+		t.Fatalf("accepted receipt = %+v, want pending before admission", status)
+	}
 	r.drain(drainer, lastReceipt.ID)
+	if status := r.receipt("projects", lastReceipt.ID); status.Status != inbox.Committed {
+		t.Fatalf("replayed receipt = %+v, want committed", status)
+	}
 
 	conflict := r.must("projects-owner", map[string]any{"kind": "decision", "project": project, "workstream": stream, "decision": "assume-1", "outcome": "Again.", "decider": "owner", "author": "kyle", "created_at": ts(9), "updated_at": ts(9)})
 	r.drain(drainer, conflict.ID)
@@ -325,15 +356,50 @@ func TestWorkRecordsEndToEnd(t *testing.T) {
 	}
 	wantProject := map[string]entry{"ruling-0": wantStream["ruling-0"]}
 
+	if code, raw := r.read("kyle", "get_bundle", map[string]string{"scope": strm}); !temporaryAuthorizationDenial(code, raw) {
+		t.Fatalf("bundle after receipt replay before derived reconciliation = %d %s, want authorization-unavailable 503", code, raw)
+	}
+
+	feedHeld := true
 	var last map[string]entry
 	waitUntil(t, "the records being served as expected", 3*time.Minute, r.stderr, func() string {
-		b, _ := r.bundle("kyle", strm)
+		status, err := window.ReadStatus(t.Context(), drainer.Backend, clock.Now())
+		if err != nil {
+			t.Fatalf("reading private window status: %v", err)
+		}
+		if status.State == "complete" && feedHeld {
+			if status.Window.Cutoff < conflict.Sequence {
+				t.Fatalf("completed cutoff = %d, excludes last receipt sequence %d", status.Window.Cutoff, conflict.Sequence)
+			}
+			changes, err := l0.New(pool).Changes(t.Context(), l0.Cursor{}, l0.Filter{Source: "projects"}, 1)
+			if err != nil || len(changes) != 0 {
+				t.Fatalf("feed behind older transaction = %+v, %v, want no eligible events", changes, err)
+			}
+			if err := prior.Rollback(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			feedHeld = false
+		}
+		bundles := make(map[string]bundle.Bundle, 2)
+		for _, scope := range []string{strm, proj} {
+			code, raw := r.read("kyle", "get_bundle", map[string]string{"scope": scope})
+			if temporaryAuthorizationDenial(code, raw) {
+				clock.advance()
+				return string(raw)
+			}
+			var b bundle.Bundle
+			if code != http.StatusOK || json.Unmarshal(raw, &b) != nil {
+				t.Fatalf("get_bundle(%s) as kyle = %d %s", scope, code, raw)
+			}
+			bundles[scope] = b
+		}
+		b, pb := bundles[strm], bundles[proj]
 		last = r.log(strm, b)
-		pb, _ := r.bundle("kyle", proj)
-		if fmt.Sprint(last) == fmt.Sprint(wantStream) && fmt.Sprint(r.log(proj, pb)) == fmt.Sprint(wantProject) && len(b.Anchors) > 0 && len(pb.Anchors) > 0 {
+		if status.State == "complete" && fmt.Sprint(last) == fmt.Sprint(wantStream) && fmt.Sprint(r.log(proj, pb)) == fmt.Sprint(wantProject) && len(b.Anchors) > 0 && len(pb.Anchors) > 0 {
 			return ""
 		}
-		return fmt.Sprintf("served on %s: %v, want: %v", strm, last, wantStream)
+		clock.advance()
+		return fmt.Sprintf("window state=%s stage=%s failure=%s; served on %s: %v, want: %v", status.State, status.Window.Stage, status.Failure, strm, last, wantStream)
 	})
 
 	var specIDs []string
@@ -449,9 +515,4 @@ func TestWorkRecordsEndToEnd(t *testing.T) {
 	stub.mu.Lock()
 	t.Logf("EVIDENCE: model stub received %v calls (by schema); none carried a decision's text", stub.schemas)
 	stub.mu.Unlock()
-
-	stop()
-	if t.Failed() {
-		t.Logf("hearsay all log:\n%s", r.stderr.String())
-	}
 }

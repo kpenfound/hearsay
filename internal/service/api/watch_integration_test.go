@@ -21,6 +21,7 @@ import (
 
 	"github.com/kpenfound/hearsay/internal/config"
 	"github.com/kpenfound/hearsay/internal/connector"
+	"github.com/kpenfound/hearsay/internal/control/controltest"
 	"github.com/kpenfound/hearsay/internal/db"
 	"github.com/kpenfound/hearsay/internal/db/dbtest"
 	"github.com/kpenfound/hearsay/internal/l0"
@@ -85,7 +86,7 @@ func newWatchWorld(t *testing.T) *watchWorld {
 		w.principals[i].TokenEnv = env
 		t.Setenv(env, "reach-"+w.principals[i].ID+"-credential")
 	}
-	w.calls, err = api.NewCalls(pool, config.Repo{Principals: w.principals}, nil)
+	w.calls, err = trustedCalls(t, pool, config.Repo{Principals: w.principals}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -435,7 +436,7 @@ func TestWatchWaitsThenReturnsEmpty(t *testing.T) {
 	}
 	defer pool.Close()
 	read := make(chan struct{}, 1)
-	calls, err := api.NewCalls(feedReadSignal{DB: pool, read: read}, config.Repo{Principals: w.principals}, nil)
+	calls, err := trustedCalls(t, feedReadSignal{DB: pool, read: read}, config.Repo{Principals: w.principals}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -531,7 +532,7 @@ func TestAWaitingWatchEndsWhenTheServerStops(t *testing.T) {
 	defer cancel()
 	stopped := make(chan error, 1)
 	go func() {
-		stopped <- api.Run(ctx, &config.Config{Repo: config.Repo{Principals: w.principals}}, api.Deps{Pool: pool, Listener: listener})
+		stopped <- api.Run(ctx, &config.Config{Repo: config.Repo{Principals: w.principals}}, api.Deps{Control: controltest.Open(t), Pool: pool, Listener: listener})
 	}()
 	answered := make(chan string, 1)
 	go func() {

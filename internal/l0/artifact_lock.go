@@ -25,14 +25,9 @@ func artifactLockKey(a ArtifactRef) int64 {
 }
 
 // HoldArtifacts takes the per-artifact locks [Store.SerializeArtifact] writes
-// under, for every artifact given, in one order so that two holders never wait
-// for each other. The caller holds them until the returned function runs, which
-// is after the transaction that read or deleted the artifacts has finished: a
-// transaction that starts after the locks are held sees every write that
-// completed before them, and a writer that waits for them sees the deletion.
-//
-// The locks belong to the connection, not to a transaction, so that the
-// deletion's snapshot is taken after them.
+// under, in a shared order. Hold them until the reading or deleting transaction
+// finishes. Read current committed state after acquisition so prior writers are
+// included and later writers observe the deletion. The locks belong to the connection.
 func HoldArtifacts(ctx context.Context, conn *pgxpool.Conn, artifacts []ArtifactRef) (func(), error) {
 	keys := make([]int64, 0, len(artifacts))
 	for _, a := range artifacts {

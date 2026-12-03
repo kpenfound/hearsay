@@ -410,6 +410,34 @@ Failures every call shares before it is dispatched keep their statuses and code-
 
 ## Access control
 
+The private local authorization authority binds security epochs to the loaded
+configuration. Protected calls check it before both reusable and authoritative
+reads, then reserve response delivery through the actual write and flush.
+Permission/deletion changes close new admission and drain prior transmissions
+before becoming effective. Watches cancel on invalidation or lost trust.
+Disconnected clients, missed messages, pending fences and configuration
+mismatches grant no access; completed content generations grant no authorization.
+
+Source access changes and resync requests fence before acceptance. Derived
+processing stages fence changes to effective reach and visibility. Completion
+requires durable, checked security evidence; deletion fences persist through the
+responsible cleanup lifecycle. After source work the coordinator admits a durable
+capture of exact settled source obligations before distillation. After assertion
+it admits an authoritative verification of all affected derived ACL provenance.
+Both retained and current source ACLs must cover each served grant. Missing or
+stale proof retains denial. Retirement checks unchanged security state and current
+assignment/ownership atomically; newer obligations remain pending. Neither an L0
+receipt nor a worker completion establishes this proof. The authority conservatively refuses serving
+across the deployment while an affected scope remains unproven. See the
+[authorization contract](../internal/authorization/README.md).
+
+Configuration and principal/agent policy are immutable within each process.
+Direct database or configuration edits require a coordinated stop, drain,
+invalidation and restart of serving and mutation participants. One deployment
+uses one configuration digest; mismatched peers and retained storage refuse
+startup. Preserve pending work and security evidence during configuration
+migration rather than discarding retained state.
+
 Four control points, from cheapest to most involved.
 
 1. Ingest allowlist. Default deny at L0. Public channels, named repos, specified Drive folders, transcripts for tagged meetings. DMs and private channels are never ingested unless listed. What is not in L0 cannot leak.

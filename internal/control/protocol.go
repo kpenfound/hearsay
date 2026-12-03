@@ -6,7 +6,7 @@ import (
 )
 
 // ProtocolVersion identifies the wire contract; incompatible peers fail before dispatch.
-const ProtocolVersion = "2"
+const ProtocolVersion = "3"
 
 // Identity binds messages to one deployment and loaded configuration.
 type Identity struct {
@@ -19,12 +19,14 @@ type Stage string
 
 // Shared stage names are transport contracts, not scheduling logic.
 const (
-	Ingest       Stage = "ingest"
-	Sources      Stage = "sources"
-	Distill      Stage = "distill"
-	Assert       Stage = "assert"
-	Housekeeping Stage = "housekeeping"
-	Projection   Stage = "projection"
+	Ingest                 Stage = "ingest"
+	Sources                Stage = "sources"
+	CaptureAuthorization   Stage = "capture_authorization"
+	ReconcileAuthorization Stage = "reconcile_authorization"
+	Distill                Stage = "distill"
+	Assert                 Stage = "assert"
+	Housekeeping           Stage = "housekeeping"
+	Projection             Stage = "projection"
 )
 
 // Window is durable coordinator progress under one ownership fence.

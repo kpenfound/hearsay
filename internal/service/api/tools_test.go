@@ -24,7 +24,7 @@ func toolNames(tools []api.Tool) []string {
 func newToolsHandler(t *testing.T) http.Handler {
 	t.Helper()
 	t.Setenv("HEARSAY_TEST_TOOLS_TOKEN", "test-tools-credential")
-	calls, err := api.NewCalls(nil, config.Repo{Principals: []principal.Principal{
+	calls, err := trustedCalls(t, nil, config.Repo{Principals: []principal.Principal{
 		{ID: "kyle", Kind: principal.KindHuman, TokenEnv: "HEARSAY_TEST_TOOLS_TOKEN"},
 	}}, nil)
 	if err != nil {

@@ -8,9 +8,11 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/kpenfound/hearsay/internal/authorization"
 	"github.com/kpenfound/hearsay/internal/config"
 	"github.com/kpenfound/hearsay/internal/connector/ingress"
 	"github.com/kpenfound/hearsay/internal/control"
+	"github.com/kpenfound/hearsay/internal/deletion"
 	"github.com/kpenfound/hearsay/internal/service"
 	"github.com/kpenfound/hearsay/internal/window"
 )
@@ -41,14 +43,35 @@ func windowRunners(ctx context.Context, cfg *config.Config, deps *Deps, owner bo
 		}
 	}
 	if owner && deps.RunIngestion == nil {
+		security, err := service.SourceAuthorization(cfg.Repo, deps.Control, deps.Pool)
+		if err != nil {
+			return err
+		}
+		securityStages := []control.Stage{control.CaptureAuthorization, control.ReconcileAuthorization}
+		for _, stage := range securityStages {
+			if err := control.Register(ctx, deps.Control, control.Participant{Name: "authorization", Stage: stage}); err != nil {
+				return err
+			}
+		}
 		coordinator := window.Coordinator{Backend: deps.Control, Clock: deps.WindowClock}
 		deps.RunIngestion = func(ctx context.Context, drainer *ingress.Drainer) error {
 			return service.RunAll(ctx, map[string]service.RunFunc{
 				"coordinator": coordinator.Run,
+				"authorization": func(ctx context.Context) error {
+					return control.RunParticipant(ctx, deps.Control, "authorization", securityStages, security)
+				},
 				"ingress": func(ctx context.Context) error {
 					return control.RunParticipant(ctx, deps.Control, "ingress", []control.Stage{control.Ingest},
 						func(ctx context.Context, a control.Assignment) (control.StageResult, error) {
+							digest, err := cfg.Repo.SecurityDigest()
+							if err != nil {
+								return control.StageResult{}, err
+							}
+							safety := authorization.Authority{Backend: deps.Control, Digest: digest}
 							result, err := drainer.DrainThrough(ctx, a.Cutoff, a.Fence)
+							if err == nil && result.Complete() {
+								err = deletion.Recover(ctx, deps.Pool, cfg.Repo, safety)
+							}
 							evidence, encodeErr := json.Marshal(result)
 							if encodeErr != nil {
 								return control.StageResult{}, fmt.Errorf("encoding ingestion barrier: %w", encodeErr)
