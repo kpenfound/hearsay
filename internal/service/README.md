@@ -155,3 +155,10 @@ and its authoritative ACL verification after assertion. Both are finite stages
 over the same private boundary. Verification failures report blocked processing;
 source fences remain effective across retries and restart. Ownership and
 assignment guards protect completion without advancing assignment versions.
+
+Supported layouts run one process per role, with connectors as the only retained
+volume owner. Clients use private port 8084 and never mount the embedded store.
+Root filesystems are read-only; owner directory permissions and retention are
+provisioned separately. Replacement stops all old participants before new protocol
+peers start. See [deployment operation](../../docs/deploy.md) for drain, rollback,
+private credentials and retained-volume recovery.

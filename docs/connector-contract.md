@@ -2332,3 +2332,9 @@ stage, content generation, timer or broadcast cannot clear a fence. The trusted 
 completion interfaces are described in
 [the authorization contract](../internal/authorization/README.md). Deletion
 payload cleanup and source-specific tombstones retain their source rules.
+
+Retained owner storage and private client connectivity are part of the deployment
+contract. A source checkpoint and its accepted work must recover together; a blank
+replacement inbox cannot establish acceptance or resync completion. Operators
+must stop all participants before incompatible protocol replacement and preserve
+pending receipts during drain/rollback. See [deployment and recovery](deploy.md#storage-and-recovery).

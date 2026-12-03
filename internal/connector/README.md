@@ -80,3 +80,9 @@ Background GitHub/Slack/Discord history and stream writes use the local gate;
 the command recorder remains synchronous. Work peer gates are scoped to the
 current replay transaction or admitted source pass, so propagation uses the
 same authoritative operation across both sources.
+
+Retained owner storage and private client connectivity are part of the deployment
+contract. A source checkpoint and its accepted work must recover together; a blank
+replacement inbox cannot establish acceptance or resync completion. Operators
+must stop all participants before incompatible protocol replacement and preserve
+pending receipts during drain/rollback. See [deployment and recovery](../../docs/deploy.md#storage-and-recovery).

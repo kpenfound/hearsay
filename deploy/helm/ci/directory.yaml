@@ -34,5 +34,6 @@ config:
         identities:
           - source: agent-sessions
             native_id: assistant
-api:
-  replicas: 2
+control:
+  deployment: team
+  existingSecret: hearsay-control

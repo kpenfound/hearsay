@@ -847,15 +847,20 @@ source ids must be configured; repositories may arrive later.
 
 | Status | When |
 |---|---|
-| 202 `{"id":"<event id>"}` | Written or already held; a project's access propagation is complete |
-| 204 | A deletion of something not held |
+| 202 `{"status":"queued","receipt":{"id":"<receipt>","sequence":1}}` | Durably accepted locally; authoritative Work checks and access propagation execute during replay |
 | 400 | Invalid request; the body says why |
 | 401 | Missing or unknown token |
 | 403 | Poster excluded, attribution from a non-attributor, or author not a configured human or agent |
-| 405 | Anything but POST |
-| 409 | Rewritten revision key, missing project, a missing workstream, an unheld superseded decision, or a document or decision id already held elsewhere in the project (the body says where) |
+| 405 | Unsupported method; authenticated GET of `/hooks/<source>/receipts/<receipt>` retrieves an outcome |
+| 409 | An acceptance identity reused with different bytes |
+| 410 | Acceptance identity has expired; no new acceptance is made |
 | 413 | Body over 4 MiB |
-| 500 | Ingestion or propagation failed; retry |
+| 503 | Durable acceptance or storage unavailable; retry the same identity and bytes |
+
+Database-dependent conflicts such as a missing project/workstream, revision-key
+reuse or inadmissible supersession resolve through the receipt. An ingestion
+acknowledgement does not establish that project access propagation completed.
+See [asynchronous acceptance](connector-contract.md#durable-asynchronous-acceptance-and-replay).
 
 ## `scopes/`
 
@@ -2059,9 +2064,9 @@ Provision the owner directory and supply the private credential through the
 service environment or secret mechanism, then start the owner:
 
 ```sh
-hearsay connectors --config ./hearsay.yaml --deployment team \\
+hearsay connectors --config ./hearsay.yaml --deployment team \
   --data-dir /var/lib/hearsay --data-retained --control-listen 127.0.0.1:8084
-hearsay api --config ./hearsay.yaml --deployment team \\
+hearsay api --config ./hearsay.yaml --deployment team \
   --control-url http://127.0.0.1:8084
 ```
 
@@ -2088,3 +2093,12 @@ matching identity/configuration while every other owner is stopped. See the
 [inbox storage contract](../internal/inbox/README.md) and
 [private protocol](../internal/control/README.md) for failure, retry, retention,
 fencing and backup semantics.
+
+Supported Compose and Helm layouts supply one owner with retained writable storage
+and private clients with no store mount. Both require one process per role; the
+chart refuses unsafe replica counts, disabled storage and shared RWX ownership.
+See [deployment operation](deploy.md) for retained volume permissions, private
+credentials, maintenance replacement, drain, rollback and paired storage recovery.
+An existing inbox is bound to its configuration digest: an ordinary restart with
+a different digest is refused, and deleting or editing its metadata is not a
+configuration migration.

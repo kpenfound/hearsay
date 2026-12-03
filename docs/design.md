@@ -641,6 +641,16 @@ decide their business completion barriers. See
 [durable owner configuration](config.md#durable-owner-and-private-clients) for
 storage, identity, private connectivity, retention and recovery requirements.
 
+Supported packaging runs one process per role. Only connectors mounts retained
+inbox storage; separate services reach its authenticated private listener. Root
+filesystems are read-only and the owner's private directory is writable by its
+uid. Named volumes/PVCs survive replacement, with exclusive file ownership and
+Recreate rollout. All old participants stop before a protocol replacement.
+Retained-volume recovery preserves accepted work and the active cutoff; storage
+loss is a distinct incident. Back up Postgres together with the stopped inbox,
+configuration and deployment identity. Drain and compatibility requirements for
+rollback are in [the operator guide](deploy.md#drain-and-rollback).
+
 The inbox owner hosts the processing coordinator on UTC quarter-hour boundaries.
 Each window retains its identity, fixed cutoff and stage progress across restart.
 Captured ingestion must have confirmed committed or permitted terminal outcomes

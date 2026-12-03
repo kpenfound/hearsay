@@ -175,6 +175,7 @@ type Hearsay {
       .from("alpine:3.22")
       .withExec(["apk", "add", "--no-cache", "ca-certificates", "tzdata"])
       .withFile("/usr/local/bin/hearsay", build(ws, version: version, platform: platform))
+      .withFile("/usr/local/libexec/hearsay-client-start.sh", source(ws).file("deploy/client-start.sh"), permissions: 493)
       .withUser("nobody")
       .withEntrypoint(["/usr/local/bin/hearsay"])
       .withoutDefaultArgs
@@ -211,7 +212,7 @@ type Hearsay {
   }
 
   """
-  The throwaway Postgres the tests and the dev stack run against.
+  The throwaway Postgres used by isolated tests and QA sessions.
 
   The pgvector build, not stock Postgres: the embedding column is on the L1
   table, so a plain server fails on the first migration. Postgres 16 is the
@@ -287,7 +288,7 @@ type Hearsay {
   """
   The image with its runtime dependencies attached: Postgres bound as a service
   and HEARSAY_DATABASE_URL pointing at it. Everything that runs the binary for
-  development builds on this.
+  isolated QA builds on this.
   """
   let runtime(ws: Workspace!): Container! {
     image(ws)
@@ -348,7 +349,10 @@ type Hearsay {
   describes it.
   """
   let composeDir(ws: Workspace!): Directory! {
-    ws.directory("/deploy/compose")
+    container.from("alpine:3.22")
+      .withDirectory("/deploy", ws.directory("/deploy/compose"))
+      .withExec(["chmod", "-R", "a+rX", "/deploy/config"])
+      .directory("/deploy")
   }
 
   """
@@ -393,8 +397,8 @@ type Hearsay {
           . as $c
           | {"connectors": "8081", "distiller": "8082", "assert-worker": "8083", "api": "8080"} as $port
           | [
-            (if ($c.services | keys) != ["api", "assert-worker", "connectors", "distiller", "migrate", "postgres"]
-              then "services are " + ($c.services | keys | join(", ")) + "; want postgres, migrate, connectors, distiller, assert-worker and api" else empty end),
+            (if ($c.services | keys) != ["api", "assert-worker", "connectors", "distiller", "inbox-init", "migrate", "postgres"]
+              then "services are " + ($c.services | keys | join(", ")) + "; want postgres, migrate, inbox-init and four services" else empty end),
             ([$c.services | to_entries[] | .key as $k | (.value.ports // [])[] | $k + " " + (.host_ip // "") + ":" + (.published | tostring) + ":" + (.target | tostring)] | sort) as $pub
             | (if $pub != ["api 127.0.0.1:8080:8080", "connectors 127.0.0.1:8081:8081"]
               then "published ports are [" + ($pub | join(", ")) + "]; want only the API's 8080 and the connectors' 8081, on loopback" else empty end),
@@ -403,6 +407,9 @@ type Hearsay {
                 (if ([$p.volumes[]? | select(.type == "volume" and .source == "pgdata" and .target == "/var/lib/postgresql/data")] | length) != 1 then "postgres: its data is not on the named volume pgdata" else empty end),
                 (if ($p.environment | keys) != ["POSTGRES_DB", "POSTGRES_PASSWORD", "POSTGRES_USER"] then "postgres: sees " + ($p.environment | keys | join(", ")) + "; want only its own settings" else empty end),
                 (if $p.healthcheck.test == null then "postgres: no healthcheck" else empty end)),
+            (if $c.volumes.inbox.name != "hearsay-team-inbox" then "inbox volume identity is unstable" else empty end),
+            ($c.services["inbox-init"] as $i
+              | if $i.user != "0:0" or $i.read_only != true or [$i.volumes[] | select(.source == "inbox" and .target == "/var/lib/hearsay")] == [] or ($i.command | join(" ") | contains("chown 65534:65534") and contains("chmod 0700")) != true then "inbox permissions initialization is missing" else empty end),
             ($c.services.migrate as $m
               | (if $m.command != ["migrate", "up"] then "migrate: command is not migrate up" else empty end),
                 (if $m.image != $img then "migrate: image is not HEARSAY_IMAGE" else empty end),
@@ -411,6 +418,19 @@ type Hearsay {
                 (if ($m.restart // "no") != "no" then "migrate: restarts; it is a job" else empty end)),
             ($port | keys[] as $n | $c.services[$n] as $s
               | (if $s.command != [$n] then $n + ": command is not " + $n else empty end),
+                (if $s.entrypoint != (if $n == "connectors" then ["/usr/local/bin/hearsay"] else ["/bin/sh", "/usr/local/libexec/hearsay-client-start.sh"] end) then $n + ": private startup ordering is missing" else empty end),
+                (if $s.container_name != ("hearsay-team-" + $n) then $n + ": singleton container name is missing" else empty end),
+                (if $s.read_only != true then $n + ": root filesystem is writable" else empty end),
+                (if $s.environment.HEARSAY_DEPLOYMENT != "team" or ($s.environment.HEARSAY_CONTROL_TOKEN | length) == 0 then $n + ": private identity or credential is missing" else empty end),
+                (if $s.environment.HEARSAY_CONTROL_URL != "http://connectors:8084" then $n + ": private client URL is missing" else empty end),
+                (if $s.environment.HEARSAY_CONTROL_MODE != (if $n == "connectors" then "owner" else "client" end) then $n + ": unsafe ownership role" else empty end),
+                (if $n == "connectors" then
+                  (if $s.environment.HEARSAY_DATA_DIR != "/var/lib/hearsay/inbox" or $s.environment.HEARSAY_DATA_RETAINED != "true" or $s.environment.HEARSAY_CONTROL_LISTEN != "0.0.0.0:8084" then "connectors: retained directory or listener missing" else empty end),
+                  (if [$s.volumes[] | select(.source == "inbox" and .target == "/var/lib/hearsay" and .type == "volume")] | length != 1 then "connectors: missing named inbox volume" else empty end),
+                  (if $s.depends_on["inbox-init"].condition != "service_completed_successfully" then "connectors: permissions are not initialized before startup" else empty end)
+                 else
+                  (if $s.environment.HEARSAY_DATA_DIR != "" or $s.environment.HEARSAY_DATA_RETAINED != "false" or [$s.volumes[] | select(.source == "inbox")] != [] then $n + ": client mounts or opens the store" else empty end)
+                 end),
                 (if $s.image != $img then $n + ": image is not HEARSAY_IMAGE" else empty end),
                 (if $s.depends_on.postgres.condition != "service_healthy" then $n + ": does not wait for a healthy postgres" else empty end),
                 (if $s.depends_on.migrate.condition != "service_completed_successfully" then $n + ": does not wait for the migration job to succeed" else empty end),
@@ -436,6 +456,7 @@ type Hearsay {
           [ "$(words Service RemainAfterExit)" = yes ] || ufail "[Service] does not set RemainAfterExit=yes"
           [ "$(words Service WorkingDirectory)" = /opt/hearsay ] || ufail "[Service] WorkingDirectory is not /opt/hearsay"
           [ "$(words Service TimeoutStartSec)" = 600 ] || ufail "[Service] TimeoutStartSec is not 600, ten minutes"
+          [ "$(words Service TimeoutStopSec)" = 120 ] || ufail "[Service] TimeoutStopSec is not 120, allowing joined shutdown"
           has Install WantedBy multi-user.target || ufail "[Install] is not WantedBy=multi-user.target"
           [ -z "$(sec Service | grep -E '^(EnvironmentFile|ExecReload)=' || true)" ] || ufail "[Service] sets EnvironmentFile or ExecReload; Compose reads .env itself and a reload is a manual restart"
           [ "$(sec Service | grep -cE '^ExecStart=')" = 1 ] && sec Service | grep -qE '^ExecStart=(/[^ ]*/)?docker compose up -d --wait$' || ufail "[Service] ExecStart is not exactly docker compose up -d --wait"
@@ -510,20 +531,31 @@ type Hearsay {
         | [
           ([$all[] | .kind + "/" + .metadata.name] | sort) as $objs
           | (if $objs != ["ConfigMap/r-hearsay-config", "Deployment/r-hearsay-api", "Deployment/r-hearsay-assert-worker", "Deployment/r-hearsay-connectors", "Deployment/r-hearsay-distiller",
-                          "Ingress/r-hearsay", "Job/r-hearsay-migrate", "Service/r-hearsay-api", "Service/r-hearsay-connectors"]
-            then "renders " + ($objs | join(", ")) + "; want the ConfigMap, four Deployments, the migration Job, two Services and the Ingress, and no Secret" else empty end),
+                          "Ingress/r-hearsay", "Job/r-hearsay-migrate", "NetworkPolicy/r-hearsay-control", "PersistentVolumeClaim/r-hearsay-inbox", "Service/r-hearsay-api", "Service/r-hearsay-connectors", "Service/r-hearsay-control"]
+            then "renders " + ($objs | join(", ")) + "; want the ConfigMap, four Deployments, the migration Job, three Services, retained claim, private NetworkPolicy and Ingress, and no Secret" else empty end),
           ($port | to_entries[] | .key as $n | .value as $p
             | ($all | of("Deployment") | map(select(.metadata.name == "r-hearsay-" + $n)) | .[0]) as $d
             | select($d != null)
             | $d.spec.template.spec as $s | $s.containers[0] as $c | ($c.env | envmap) as $env
             | (if $c.image != $img then $n + ": image is " + $c.image + "; want " + $img else empty end),
               (if $c.args[0] != $n then $n + ": the subcommand is not " + $n else empty end),
+              (if ($c.command // []) != (if $n == "connectors" then [] else ["/bin/sh", "/usr/local/libexec/hearsay-client-start.sh"] end) then $n + ": private startup ordering is missing" else empty end),
               (if $d.spec.replicas != 1 then $n + ": " + ($d.spec.replicas | tostring) + " replicas by default; docs/deploy.md says one" else empty end),
+              (if $d.spec.strategy != {"type": "Recreate"} then $n + ": replacement may overlap participants" else empty end),
+              (if $env.HEARSAY_DEPLOYMENT != "team" or $env.HEARSAY_CONTROL_URL != "http://r-hearsay-control:8084" or $env.HEARSAY_CONTROL_TOKEN != {"name": "hearsay-control", "key": "HEARSAY_CONTROL_TOKEN"} then $n + ": private identity, URL or secret reference missing" else empty end),
+              (if $env.HEARSAY_CONTROL_MODE != (if $n == "connectors" then "owner" else "client" end) then $n + ": incorrect storage ownership" else empty end),
+              (if $n == "connectors" then
+                 (if [$s.volumes[] | select(.name == "inbox") | .persistentVolumeClaim.claimName] != ["r-hearsay-inbox"] or [$c.volumeMounts[] | select(.name == "inbox") | .mountPath] != ["/var/lib/hearsay"] or $env.HEARSAY_DATA_DIR != "/var/lib/hearsay/inbox" or $env.HEARSAY_DATA_RETAINED != "true" then "connectors: retained storage is not writable and explicit" else empty end),
+                 (if $s.securityContext.fsGroup != 65534 or $s.initContainers[0].name != "inbox-permissions" or ($s.initContainers[0].args | join(" ") | contains("chmod 0700")) != true then "connectors: volume permissions initialization is missing" else empty end),
+                 (if [$c.ports[] | select(.name == "control") | .containerPort] != [8084] then "connectors: private port is missing" else empty end)
+               else
+                 (if [$s.volumes[] | select(.name == "inbox")] != [] or [$c.volumeMounts[] | select(.name == "inbox")] != [] or $env.HEARSAY_DATA_DIR != "" or $env.HEARSAY_DATA_RETAINED != "false" then $n + ": client mounts or opens embedded storage" else empty end)
+               end),
               (if [$c.ports[] | select(.name == "http") | .containerPort] != [$p] then $n + ": its http port is not " + ($p | tostring) else empty end),
               (if $c.startupProbe.httpGet != {"path": "/healthz", "port": "http"} then $n + ": the startup probe is not /healthz" else empty end),
               (if $c.livenessProbe.httpGet != {"path": "/healthz", "port": "http"} then $n + ": the liveness probe is not /healthz" else empty end),
               (if $c.readinessProbe.httpGet != {"path": "/readyz", "port": "http"} then $n + ": the readiness probe is not /readyz" else empty end),
-              (if ($env | keys) != (["ANTHROPIC_API_KEY", "HEARSAY_ASSISTANT_TOKEN", "HEARSAY_CONFIG", "HEARSAY_DATABASE_URL", "HEARSAY_LOG_LEVEL", "HEARSAY_OPERATOR_TOKEN"] + (if $n == "distiller" or $n == "assert-worker" then ["HEARSAY_JEV_API_KEY"] else [] end) | sort)
+              (if ($env | keys) != (["ANTHROPIC_API_KEY", "HEARSAY_ASSISTANT_TOKEN", "HEARSAY_CONFIG", "HEARSAY_DATABASE_URL", "HEARSAY_LOG_LEVEL", "HEARSAY_OPERATOR_TOKEN", "HEARSAY_CONTROL_MODE", "HEARSAY_CONTROL_LISTEN", "HEARSAY_CONTROL_URL", "HEARSAY_CONTROL_TOKEN", "HEARSAY_CONTROL_TOKEN_ENV", "HEARSAY_DATA_DIR", "HEARSAY_DATA_RETAINED", "HEARSAY_DEPLOYMENT"] + (if $n == "connectors" then ["HEARSAY_INBOX_MAX_BYTES", "HEARSAY_INBOX_MAX_PENDING", "HEARSAY_INBOX_MAX_PAYLOAD", "HEARSAY_INBOX_OUTCOME_RETENTION"] else [] end) + (if $n == "distiller" or $n == "assert-worker" then ["HEARSAY_JEV_API_KEY"] else [] end) | sort)
                 then $n + ": its environment is " + ($env | keys | join(", ")) else empty end),
               (if $env.HEARSAY_CONFIG != "/etc/hearsay" then $n + ": HEARSAY_CONFIG is not /etc/hearsay" else empty end),
               (if $env.HEARSAY_DATABASE_URL != $db then $n + ": HEARSAY_DATABASE_URL is not database.existingSecret's key" else empty end),
@@ -540,8 +572,14 @@ type Hearsay {
             | if $a != ["connectors", "--source", "agent-sessions"] then "connectors: args are " + ($a | join(" ")) + "; want connectors.sources as --source" else empty end),
           ([$all | of("Service")[] | .metadata.name + " " + .spec.type + " " + .spec.selector["app.kubernetes.io/component"] + " "
               + (.spec.ports | map((.port | tostring) + "->" + (.targetPort | tostring)) | join(","))] | sort) as $svcs
-          | (if $svcs != ["r-hearsay-api ClusterIP api 8080->http", "r-hearsay-connectors ClusterIP connectors 8081->http"]
+          | (if $svcs != ["r-hearsay-api ClusterIP api 8080->http", "r-hearsay-connectors ClusterIP connectors 8081->http", "r-hearsay-control ClusterIP connectors 8084->control"]
             then "services are [" + ($svcs | join("; ")) + "]; want the API on 8080 and the connectors on 8081, in the cluster" else empty end),
+          ($all | of("PersistentVolumeClaim") | .[0]) as $pvc
+          | (if $pvc.metadata.annotations["helm.sh/resource-policy"] != "keep" or $pvc.spec.accessModes != ["ReadWriteOncePod"] then "inbox: claim must be retained and exclusive to one pod" else empty end),
+          ($all | of("NetworkPolicy") | .[0].spec) as $policy
+          | (if [$policy.ingress[] | select(any(.ports[]; .port == 8084)) | .from] != [[{"podSelector":{"matchLabels":{"app.kubernetes.io/name":"hearsay","app.kubernetes.io/instance":"r"}}}]] then "control: private ingress must admit only this release's peers" else empty end),
+          ($all | of("Service") | map(select(.metadata.name == "r-hearsay-control")) | .[0].spec) as $control
+          | (if $control.publishNotReadyAddresses != true then "control: startup discovery depends on public readiness" else empty end),
           ($all | of("Job") | .[0]) as $j | select($j != null)
           | $j.spec.template.spec as $s | $s.containers[0] as $c
           | (if $j.metadata.annotations["helm.sh/hook"] != "pre-install,pre-upgrade" then "migrate: not a pre-install and pre-upgrade hook" else empty end),
@@ -576,7 +614,7 @@ type Hearsay {
               (if ([$s.volumes[] | select(.name == "config")][0].configMap.items | map(.key + "=" + .path))
                   != ["README.md=README.md", "principals.agents.yaml=principals/agents.yaml", "principals.people.yaml=principals/people.yaml", "scopes.team.yaml=scopes/team.yaml", "sources.agent-sessions.yaml=sources/agent-sessions.yaml"]
                 then $n + ": the ConfigMap's keys are not mounted at their paths" else empty end)),
-          (if ($all | of("Deployment") | map(select(.metadata.name == "r-hearsay-api")) | .[0].spec.replicas) != 2 then "api: replicas is not passed through" else empty end),
+          (if ($all | of("Deployment") | map(select(.metadata.name == "r-hearsay-api")) | .[0].spec.replicas) != 1 then "api: singleton replica missing" else empty end),
           (if ($all | of("Job") | .[0].spec.template.spec.containers[0].envFrom) != null then "migrate: reads existingSecrets" else empty end)
         ] | .[]
         JQ
@@ -622,10 +660,10 @@ type Hearsay {
           if out=$(render "$@" 2>&1); then fail "rendered with $*; want it refused: $want"
           else echo "$out" | grep -qF "$want" || fail "with $*: $out; want: $want"; fi
         }
-        refuse "image.tag is required" --set database.existingSecret=db --set config.hearsayYaml=x
-        refuse "database.existingSecret is required" --set image.tag=v1 --set config.hearsayYaml=x
-        refuse "set exactly one of config.hearsayYaml, config.files and config.volume; none is set" --set image.tag=v1 --set database.existingSecret=db
-        refuse "hearsayYaml and volume are set" --set image.tag=v1 --set database.existingSecret=db --set config.hearsayYaml=x --set config.volume.configMap.name=c
+        refuse "image.tag is required" --set control.deployment=team --set control.existingSecret=control --set database.existingSecret=db --set config.hearsayYaml=x
+        refuse "database.existingSecret is required" --set control.deployment=team --set control.existingSecret=control --set image.tag=v1 --set config.hearsayYaml=x
+        refuse "set exactly one of config.hearsayYaml, config.files and config.volume; none is set" --set image.tag=v1 --set database.existingSecret=db --set control.deployment=team --set control.existingSecret=control
+        refuse "hearsayYaml and volume are set" --set image.tag=v1 --set database.existingSecret=db --set config.hearsayYaml=x --set config.volume.configMap.name=c --set control.deployment=team --set control.existingSecret=control
         refuse "ingress.host is required" -f ci/single-file.yaml --set config.hearsayYaml=x --set ingress.host=
         refuse "ingress.tls.secretName is required" -f ci/single-file.yaml --set config.hearsayYaml=x --set ingress.tls.secretName=
         refuse "HEARSAY_DATABASE_URL is set by the chart" -f ci/single-file.yaml --set config.hearsayYaml=x --set secretEnv.HEARSAY_DATABASE_URL.secret=s --set secretEnv.HEARSAY_DATABASE_URL.key=k
@@ -633,6 +671,26 @@ type Hearsay {
         refuse "ANTHROPIC_API_KEY is in both env and secretEnv" -f ci/single-file.yaml --set config.hearsayYaml=x --set env.ANTHROPIC_API_KEY=x
         refuse "is not a path inside the configuration" -f ci/directory.yaml --set-string 'config.files.sources/nested/x\.yaml=id: x'
         refuse "would be the same ConfigMap key" -f ci/directory.yaml --set-string 'config.files.scopes\.team\.yaml=id: x'
+
+        for role in connectors distiller assertWorker api; do
+          for count in 0 2; do
+            refuse "$role.replicas must be 1" -f ci/single-file.yaml --set config.hearsayYaml=x --set "$role.replicas=$count"
+          done
+        done
+        refuse "inbox.enabled must be true" -f ci/single-file.yaml --set config.hearsayYaml=x --set inbox.enabled=false
+        refuse "inbox.accessMode must be" -f ci/single-file.yaml --set config.hearsayYaml=x --set inbox.accessMode=ReadWriteMany
+        refuse "control.deployment is required" -f ci/single-file.yaml --set config.hearsayYaml=x --set control.deployment=
+        refuse "control.existingSecret is required" -f ci/single-file.yaml --set config.hearsayYaml=x --set control.existingSecret=
+        refuse "HEARSAY_CONTROL_MODE is set by the chart" -f ci/single-file.yaml --set config.hearsayYaml=x --set api.env.HEARSAY_CONTROL_MODE=owner
+        refuse "HEARSAY_DATA_DIR is set by the chart" -f ci/single-file.yaml --set config.hearsayYaml=x --set api.env.HEARSAY_DATA_DIR=/tmp
+        refuse "clients must not mount inbox storage" -f ci/single-file.yaml --set config.hearsayYaml=x --set 'api.extraVolumes[0].name=inbox'
+        refuse "extra source mounts must be read-only" -f ci/single-file.yaml --set config.hearsayYaml=x --set 'connectors.extraVolumeMounts[0].name=vault' --set 'connectors.extraVolumeMounts[0].mountPath=/vault'
+        refuse "inbox permissions require" -f ci/single-file.yaml --set config.hearsayYaml=x --set podSecurityContext.fsGroup=1000
+        refuse "configuration must not mount the inbox claim" -f ci/single-file.yaml --set config.volume.persistentVolumeClaim.claimName=r-hearsay-inbox
+        refuse "extra source volumes must not reference the inbox" -f ci/single-file.yaml --set config.hearsayYaml=x --set 'connectors.extraVolumes[0].name=other' --set 'connectors.extraVolumes[0].persistentVolumeClaim.claimName=r-hearsay-inbox'
+        render -f ci/directory.yaml --set inbox.existingClaim=retained-team --set inbox.accessMode=ReadWriteOnce | tojson > /tmp/existing.json
+        [ "$(jq '[.[] | select(.kind == "PersistentVolumeClaim")] | length' /tmp/existing.json)" = 0 ] || fail "existing claim: creates another claim"
+        [ "$(jq -r '.[] | select(.kind == "Deployment" and .metadata.name == "r-hearsay-connectors") | .spec.template.spec.volumes[] | select(.name == "inbox") | .persistentVolumeClaim.claimName' /tmp/existing.json)" = retained-team ] || fail "existing claim: not reattached to owner"
 
         if [ -s /tmp/failures ]; then cat /tmp/failures; exit 1; fi
       """])
@@ -651,6 +709,37 @@ type Hearsay {
     image(ws)
       .withDirectory("/etc/hearsay", config)
       .withExec(["config", "validate", "/etc/hearsay"], useEntrypoint: true)
+  }
+
+  """
+  Checks the control credential recipe in docs/deploy.md without a cluster.
+
+  The documented commands run as written, with kubectl rendering the Secret
+  instead of sending it. The Secret's exact bytes then start the image's
+  connectors owner, and a client with an unreachable database has to read
+  window-status and complete client startup over the private boundary. A
+  newline-terminated credential has to be refused by the same client. Postgres
+  is bound for the owner's startup schema validation alone.
+  """
+  controlCredentialCheck(ws: Workspace!): Void @check {
+    image(ws)
+      .withUser("root")
+      .withExec(["apk", "add", "--no-cache", "jq", "kubectl", "openssl"])
+      .withUser("nobody")
+      .withServiceBinding("postgres", migratedPostgres(ws))
+      .withEnvVariable("HEARSAY_DATABASE_URL", databaseUrl)
+      .withEnvVariable("HEARSAY_CONFIG", "/etc/hearsay")
+      .withEnvVariable("HEARSAY_DEPLOYMENT", "credential-check")
+      .withEnvVariable("HEARSAY_CONTROL_URL", "http://127.0.0.1:8084")
+      .withEnvVariable("HEARSAY_OPERATOR_TOKEN", "operator-credential-check-token-32bytes")
+      .withEnvVariable("HEARSAY_ASSISTANT_TOKEN", "assistant-credential-check-token-32bytes")
+      .withDirectory("/etc/hearsay", composeDir(ws).directory("config"))
+      .withFile("/tests/deploy.md", source(ws).file("docs/deploy.md"), permissions: 420)
+      .withFile("/tests/control-credential.sh", source(ws).file("deploy/testdata/control-credential.sh"), permissions: 420)
+      .withWorkdir("/tmp")
+      .withExec(["timeout", "120", "sh", "/tests/control-credential.sh", "/tests/deploy.md", "/usr/local/libexec/hearsay-client-start.sh"])
+      .sync
+    null
   }
 
   """
@@ -691,12 +780,15 @@ type Hearsay {
         secret() { head -c 32 /dev/urandom | od -An -tx1 | tr -d ' ' | tr -d '[:space:]'; }
         password=$(secret)
         operator=$(secret)
+        assistant=$(secret)
         sed -E \
           -e "s|^HEARSAY_IMAGE=.*|HEARSAY_IMAGE=hearsay:compose-smoke|" \
           -e "s|^POSTGRES_PASSWORD=$|POSTGRES_PASSWORD=$password|" \
           -e "s|^HEARSAY_DATABASE_URL=$|HEARSAY_DATABASE_URL=postgres://hearsay:$password@postgres:5432/hearsay?sslmode=disable|" \
+          -e "s|^HEARSAY_CONTROL_TOKEN=$|HEARSAY_CONTROL_TOKEN=$(secret)|" \
+          -e "s|^HEARSAY_JEV_API_KEY=$|HEARSAY_JEV_API_KEY=not-a-real-key|" \
           -e "s|^HEARSAY_OPERATOR_TOKEN=$|HEARSAY_OPERATOR_TOKEN=$operator|" \
-          -e "s|^HEARSAY_ASSISTANT_TOKEN=$|HEARSAY_ASSISTANT_TOKEN=$(secret)|" \
+          -e "s|^HEARSAY_ASSISTANT_TOKEN=$|HEARSAY_ASSISTANT_TOKEN=$assistant|" \
           -e "s|^ANTHROPIC_API_KEY=$|ANTHROPIC_API_KEY=not-a-real-key|" \
           env.example > .env
 
@@ -722,6 +814,28 @@ type Hearsay {
         echo "get_bundle as operator: $code"
         [ "$code" = "200" ] || { echo "FAIL: get_bundle"; fail=1; }
 
+        docker compose stop postgres
+        docker compose exec -T connectors wget -q -O - \
+          --header "Authorization: Bearer $assistant" --header 'Idempotency-Key: retained-deployment-smoke' \
+          --post-data '{"on_behalf_of":"operator","session":"retained-smoke","kind":"agent_session","phase":"start","started_at":"2026-09-23T17:00:00Z","time":"2026-09-23T17:00:00Z"}' \
+          http://127.0.0.1:8081/hooks/agent-sessions > /tmp/accepted.json
+        receipt=$(jq -er '.receipt.id' /tmp/accepted.json)
+        sequence=$(jq -er '.receipt.sequence' /tmp/accepted.json)
+        docker compose exec -T api hearsay window-status > /tmp/window-before.json
+        [ "$(jq -r '.backlog.pending > 0' /tmp/window-before.json)" = true ] || { echo "FAIL: no acknowledged pending work with Postgres stopped"; exit 1; }
+        docker compose kill -s SIGKILL connectors
+        docker compose up -d --wait --no-deps postgres
+        docker compose up -d --wait --no-deps --force-recreate connectors
+        docker compose exec -T connectors wget -q -O - --header "Authorization: Bearer $assistant" \
+          "http://127.0.0.1:8081/hooks/agent-sessions/receipts/$receipt" > /tmp/recovered.json
+        jq -e --arg id "$receipt" --argjson seq "$sequence" '.receipt.id == $id and .receipt.sequence == $seq and (.status == "pending" or .status == "retryable" or .status == "committed")' /tmp/recovered.json > /dev/null
+        if docker compose run --rm --no-deps connectors > /tmp/second-owner.txt 2>&1; then
+          echo "FAIL: a second inbox owner started"; exit 1
+        fi
+        grep -q 'one writer required' /tmp/second-owner.txt || { cat /tmp/second-owner.txt; exit 1; }
+        docker compose exec -T api hearsay window-status > /tmp/window-after.json
+        echo "retained-volume crash/replacement and exclusive owner: ok"
+
         if [ "$fail" -ne 0 ]; then docker compose logs --no-color; exit 1; fi
         echo "compose smoke: ok"
       """])
@@ -729,16 +843,60 @@ type Hearsay {
   }
 
   """
-  The local stack: Postgres with pgvector, and all four services in one process
-  (`hearsay all`).
+  Export the working-tree image and Compose development launcher. Run the
+  launcher on a Docker daemon with retained storage; it keeps configuration
+  and credentials in a separate state directory.
 
-  There is no file watcher. Restarting is the reload: stop `dagger up` and run
-  it again, and the rebuild is a cached one.
+      dagger api call hearsay dev -o ./dist/dev
+      sh ./dist/dev/dev ./var/dev init
+      sh ./dist/dev/dev ./var/dev up
   """
-  dev(ws: Workspace!): Service! @up {
-    runtime(ws)
-      .withExposedPort(8080, description: "hearsay API (HTTP and MCP)")
-      .withExposedPort(8081, description: "hearsay connectors (webhooks and health)")
-      .asService(useEntrypoint: true, args: ["all", "--log-level", "debug", "--log-format", "text"])
+  dev(ws: Workspace!): Directory! {
+    composeDir(ws)
+      .withFile("image.tar", image(ws).asTarball)
+      .withFile("dev", source(ws).file("deploy/dev.sh"))
+  }
+
+  """
+  Check retained development initialization and refusal of destructive or
+  incomplete commands without contacting a Docker daemon.
+  """
+  devCheck(ws: Workspace!): Void @check {
+    composeCli
+      .withDirectory("/bundle", composeDir(ws))
+      .withFile("/bundle/dev", source(ws).file("deploy/dev.sh"))
+      .withFile("/tests/client-start.sh", source(ws).file("deploy/testdata/client-start.sh"))
+      .withFile("/tests/client", source(ws).file("deploy/client-start.sh"))
+      .withExec(["timeout", "15", "sh", "/tests/client-start.sh", "/tests/client"])
+      .withExec(["sh", "-ec", """
+        set -eu
+        state="/tmp/retained development"
+        sh /bundle/dev "$state" init
+        cmp /bundle/compose.yaml "$state/compose.yaml"
+        cmp /bundle/config/hearsay.yaml "$state/config/hearsay.yaml"
+        [ "$(stat -c '%a' "$state/.env")" = 600 ]
+        [ "$(stat -c '%a' "$state")" = 700 ]
+        grep -qx 'HEARSAY_DEPLOYMENT=dev' "$state/.env"
+        grep -qx 'HEARSAY_IMAGE=hearsay:dev' "$state/.env"
+        printf '\\nHEARSAY_OPERATOR_TOKEN=retained-secret\\n' >> "$state/.env"
+        cp "$state/.env" /tmp/retained-env
+        if sh /bundle/dev "$state" init > /tmp/refused 2>&1; then
+          echo "initialization overwrote retained state"; exit 1
+        fi
+        grep -q 'state directory already exists' /tmp/refused
+        cmp /tmp/retained-env "$state/.env"
+        for action in reset up; do
+          if sh /bundle/dev "$state" "$action" --unexpected > /tmp/refused 2>&1; then
+            echo "$action accepted an unsafe argument"; exit 1
+          fi
+          grep -Eq 'reset requires --discard-all-data|unexpected arguments' /tmp/refused
+        done
+        if sh /bundle/dev /tmp/uninitialized status > /tmp/refused 2>&1; then
+          echo "uninitialized state was accepted"; exit 1
+        fi
+        grep -q 'initialize the retained state directory first' /tmp/refused
+      """])
+      .sync
+    null
   }
 }
