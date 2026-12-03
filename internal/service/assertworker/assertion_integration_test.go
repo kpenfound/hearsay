@@ -13,6 +13,8 @@ import (
 
 	"github.com/kpenfound/hearsay/internal/config"
 	"github.com/kpenfound/hearsay/internal/connector"
+	"github.com/kpenfound/hearsay/internal/control"
+	"github.com/kpenfound/hearsay/internal/control/controltest"
 	"github.com/kpenfound/hearsay/internal/db/dbtest"
 	"github.com/kpenfound/hearsay/internal/l0"
 	"github.com/kpenfound/hearsay/internal/l1"
@@ -76,10 +78,12 @@ func TestAnAssertionIsAppendedWithNoModelCall(t *testing.T) {
 	if err != nil {
 		t.Fatalf("building the fake registry: %v", err)
 	}
+	backend := controltest.Open(t)
+	controltest.Start(t, backend, controltest.Participant{Name: assertworker.Name, Stage: control.Assert})
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() {
-		done <- assertworker.Run(ctx, testConfig(src), assertworker.Deps{Pool: pool, LLM: registry, Judgments: newRuleJev().judgments(t)})
+		done <- assertworker.Run(ctx, testConfig(src), assertworker.Deps{Control: backend, Pool: pool, LLM: registry, Judgments: newRuleJev().judgments(t)})
 	}()
 	graph := l2.New(pool)
 	var history []l2.Stance

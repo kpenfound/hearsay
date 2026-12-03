@@ -6,13 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/kpenfound/hearsay/internal/config"
 	"github.com/kpenfound/hearsay/internal/connector"
+	"github.com/kpenfound/hearsay/internal/control"
 	"github.com/kpenfound/hearsay/internal/l0"
 	"github.com/kpenfound/hearsay/internal/l1"
 	"github.com/kpenfound/hearsay/internal/l2"
@@ -37,31 +37,11 @@ func NewGestureFollower(pool *pgxpool.Pool, repo config.Repo, connectors *connec
 	return &GestureFollower{pool: pool, repo: repo, connectors: connectors}
 }
 
-// Run follows the feed until the context is cancelled.
-func (f *GestureFollower) Run(ctx context.Context) error {
-	tick := time.NewTicker(DefaultFollowInterval)
-	defer tick.Stop()
-	for {
-		for ctx.Err() == nil {
-			n, err := f.Once(ctx)
-			if err != nil {
-				telemetry.Logger(ctx).ErrorContext(ctx, "following gestures failed", "error", err)
-				break
-			}
-			if n < DefaultFollowBatch {
-				break
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-tick.C:
-		}
-	}
-}
-
 // Once enqueues one batch of changes and saves its cursor atomically.
 func (f *GestureFollower) Once(ctx context.Context) (int, error) {
+	if err := control.Check(ctx); err != nil {
+		return 0, err
+	}
 	from, err := l0.NewCursors(f.pool).Load(ctx, gestureConsumer)
 	if err != nil {
 		return 0, err
@@ -70,7 +50,7 @@ func (f *GestureFollower) Once(ctx context.Context) (int, error) {
 	if err != nil || len(changes) == 0 {
 		return 0, err
 	}
-	return len(changes), pgx.BeginFunc(ctx, f.pool, func(tx pgx.Tx) error {
+	err = queue.InJobTransaction(ctx, f.pool, func(tx pgx.Tx) error {
 		for _, change := range changes {
 			ev := change.Event
 			src, ok := f.repo.Source(ev.Source)
@@ -100,6 +80,10 @@ func (f *GestureFollower) Once(ctx context.Context) (int, error) {
 		_, err := l0.NewCursors(tx).Save(ctx, gestureConsumer, changes[len(changes)-1].Cursor)
 		return err
 	})
+	if err != nil {
+		return 0, err
+	}
+	return len(changes), nil
 }
 
 func (a *Asserter) applyReactionGesture(ctx context.Context, job queue.Job) error {
@@ -187,7 +171,7 @@ func (a *Asserter) applyReactionGesture(ctx context.Context, job queue.Job) erro
 	default:
 		return nil
 	}
-	return pgx.BeginFunc(ctx, a.pool, func(tx pgx.Tx) error {
+	return queue.InJobTransaction(ctx, a.pool, func(tx pgx.Tx) error {
 		_, _, err := l2.New(tx).ApplyGesture(ctx, a.repo, job.SerialKey, req)
 		if errors.Is(err, l2.ErrNotFound) && req.Action != l2.GestureUndo {
 			pending, pendingErr := queue.Unfinished(ctx, tx, l2.AssertKind(), req.Documents)

@@ -393,7 +393,7 @@ func TestOnlyCommandsAreRun(t *testing.T) {
 		t.Errorf("replies = %d, gestures = %d, want nothing for a comment and an echo", c.replies.posts, len(c.gestures()))
 	}
 	command := c.comment(12, "u1", "/hearsay pin")
-	c.followUntil(assertworker.NewCommandFollower(c.pool, c.repo, 0, 0), command)
+	c.followUntil(assertworker.NewCommandFollower(c.pool, c.repo, 0), command)
 	var queued []string
 	if err := c.pool.QueryRow(t.Context(), `SELECT array_agg(target_id) FROM queue_job WHERE target_id LIKE 'gesture:%'`).Scan(&queued); err != nil {
 		t.Fatal(err)
@@ -421,7 +421,7 @@ func TestTheCommandFollowerEnqueuesCommandsAndTheirDeletions(t *testing.T) {
 	edited := c.revision(12, 6000, "u1", "/hearsay pin", at(10), at(11), "")
 	message := c.comment(12, "u1", "Agreed.")
 
-	follower := assertworker.NewCommandFollower(pool, c.repo, 0, 0)
+	follower := assertworker.NewCommandFollower(pool, c.repo, 0)
 	c.followUntil(follower, merge)
 	deleted := []connector.Event{c.delete(ratify), c.delete(message), c.delete(merge)}
 	c.followUntil(follower, deleted[2])
@@ -660,7 +660,7 @@ func TestAReadOnlySourceTakesNoCommands(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	readThrough(t, c.pool, assertworker.CommandConsumer, assertworker.NewCommandFollower(c.pool, c.repo, 0, 0).Once, appended.Cursor)
+	readThrough(t, c.pool, assertworker.CommandConsumer, assertworker.NewCommandFollower(c.pool, c.repo, 0).Once, appended.Cursor)
 	if _, err := assertworker.Sweep(t.Context(), c.pool, c.repo); err != nil {
 		t.Fatalf("Sweep() = %v", err)
 	}

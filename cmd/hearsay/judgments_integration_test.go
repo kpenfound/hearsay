@@ -19,6 +19,8 @@ import (
 	"github.com/kpenfound/hearsay/internal/config"
 	"github.com/kpenfound/hearsay/internal/config/configtest"
 	"github.com/kpenfound/hearsay/internal/connector"
+	"github.com/kpenfound/hearsay/internal/control"
+	"github.com/kpenfound/hearsay/internal/control/controltest"
 	"github.com/kpenfound/hearsay/internal/l0"
 	"github.com/kpenfound/hearsay/internal/l1"
 	"github.com/kpenfound/hearsay/internal/llm"
@@ -132,6 +134,10 @@ func newJevWorld(t *testing.T) *jevWorld {
 	if err != nil {
 		t.Fatal(err)
 	}
+	backend := controltest.Open(t)
+	controltest.Start(t, backend,
+		controltest.Participant{Name: distiller.Name, Stage: control.Distill},
+		controltest.Participant{Name: assertworker.Name, Stage: control.Assert})
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 2)
 	for _, name := range []string{distiller.Name, assertworker.Name} {
@@ -143,9 +149,9 @@ func newJevWorld(t *testing.T) *jevWorld {
 		w.probes = append(w.probes, "http://"+listener.Addr().String()+"/readyz")
 		go func() {
 			if name == distiller.Name {
-				done <- distiller.Run(ctx, &cfg, distiller.Deps{Pool: pool, LLM: registry, Judgments: judgments, Listener: listener, Pump: distiller.PumpOptions{Interval: 5 * time.Millisecond}, Concurrency: 1})
+				done <- distiller.Run(ctx, &cfg, distiller.Deps{Control: backend, Pool: pool, LLM: registry, Judgments: judgments, Listener: listener, Concurrency: 1})
 			} else {
-				done <- assertworker.Run(ctx, &cfg, assertworker.Deps{Pool: pool, LLM: registry, Judgments: judgments, Listener: listener, Connectors: connectorRegistry(cfg.Repo.Principals, cfg.Repo.Sources)})
+				done <- assertworker.Run(ctx, &cfg, assertworker.Deps{Control: backend, Pool: pool, LLM: registry, Judgments: judgments, Listener: listener, Connectors: connectorRegistry(cfg.Repo.Principals, cfg.Repo.Sources)})
 			}
 		}()
 	}

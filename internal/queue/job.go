@@ -61,8 +61,7 @@ func (k Kind) Validate() error {
 	return nil
 }
 
-// Channel is the LISTEN/NOTIFY channel workers of this kind wake on. One
-// channel per kind, so a busy kind does not wake the workers of a quiet one.
+// Channel is this kind's transactional Postgres notification channel.
 func (k Kind) Channel() string { return channelPrefix + k.Name }
 
 // State is where a job is. A job is pending, then running, then done or

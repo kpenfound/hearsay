@@ -12,10 +12,6 @@ import (
 const (
 	// DefaultLease is how long a claim is believed without a heartbeat.
 	DefaultLease = time.Minute
-	// DefaultPollInterval is the polling floor: what a worker falls back to
-	// when a notification is missed. It bounds how late a job can be, so it is
-	// a few seconds rather than a minute.
-	DefaultPollInterval = 5 * time.Second
 	// DefaultMaxAttempts is how many runs a job gets before it fails for good.
 	DefaultMaxAttempts = 5
 	// DefaultBackoff is the first retry's delay, doubled per attempt.
@@ -23,10 +19,10 @@ const (
 	// DefaultMaxBackoff caps it.
 	DefaultMaxBackoff = 5 * time.Minute
 	// DefaultRetention is how long a done job is kept before it is deleted.
-	// Failed jobs are never deleted.
+	// Failed jobs and their latest resolving success are retained.
 	DefaultRetention = 24 * time.Hour
-	// DefaultMaintenanceInterval is how often a worker reclaims expired leases
-	// and purges what it has finished.
+	// DefaultMaintenanceInterval bounds reclamation and purge frequency while
+	// a worker is actively draining an admitted stage.
 	DefaultMaintenanceInterval = time.Minute
 )
 
@@ -57,10 +53,6 @@ type Config struct {
 	// take.
 	Lease time.Duration
 
-	// PollInterval is the polling floor. Workers wake on a notification; this
-	// is what makes a missed one a delay rather than a stranded job.
-	PollInterval time.Duration
-
 	// MaxAttempts is how many runs a job gets. The run that reaches it moves
 	// the job to failed, where it stays.
 	MaxAttempts int
@@ -72,11 +64,12 @@ type Config struct {
 	Backoff    time.Duration
 	MaxBackoff time.Duration
 
-	// Retention is how long a done job is kept. Failed jobs ignore it.
+	// Retention is how long a done job is kept, except the latest success
+	// resolving a retained failure. Failed jobs ignore it.
 	Retention time.Duration
 
-	// MaintenanceInterval is how often a running worker reclaims this kind's
-	// expired leases and purges its done jobs.
+	// MaintenanceInterval bounds reclamation and purge frequency during a drain.
+	// Each admission also performs maintenance before claiming its first batch.
 	MaintenanceInterval time.Duration
 }
 
@@ -86,9 +79,6 @@ func (c Config) withDefaults() Config {
 	}
 	if c.Lease == 0 {
 		c.Lease = DefaultLease
-	}
-	if c.PollInterval == 0 {
-		c.PollInterval = DefaultPollInterval
 	}
 	if c.MaxAttempts == 0 {
 		c.MaxAttempts = DefaultMaxAttempts
@@ -124,8 +114,6 @@ func (c Config) Validate() error {
 		return fmt.Errorf("%w: kind %s is serialized and claims one job at a time, so concurrency %d cannot be honoured", ErrInvalidJob, c.Kind.Name, c.Concurrency)
 	case c.Lease <= 0:
 		return fmt.Errorf("%w: lease %s for kind %s; a claim that is already expired would be reclaimed under the worker running it", ErrInvalidJob, c.Lease, c.Kind.Name)
-	case c.PollInterval <= 0:
-		return fmt.Errorf("%w: poll interval %s for kind %s; it is the floor under a missed notification", ErrInvalidJob, c.PollInterval, c.Kind.Name)
 	case c.MaxAttempts < 1:
 		return fmt.Errorf("%w: max attempts %d for kind %s; a job gets at least one run", ErrInvalidJob, c.MaxAttempts, c.Kind.Name)
 	case c.Backoff <= 0:

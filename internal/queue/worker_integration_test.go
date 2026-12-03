@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kpenfound/hearsay/internal/control"
+	"github.com/kpenfound/hearsay/internal/control/controltest"
 	"github.com/kpenfound/hearsay/internal/db/dbtest"
 	"github.com/kpenfound/hearsay/internal/poll"
 	"github.com/kpenfound/hearsay/internal/queue"
@@ -33,7 +35,15 @@ func run(t *testing.T, cfg queue.Config, handler queue.Handler) func() {
 	}
 	ctx, cancel := quiet(t)
 	done := make(chan error, 1)
-	go func() { done <- worker.Run(ctx) }()
+	backend := controltest.Open(t)
+	controltest.Start(t, backend, controltest.Participant{Name: cfg.Kind.Name, Stage: control.Distill})
+	go func() {
+		done <- control.RunParticipant(ctx, backend, cfg.Kind.Name, []control.Stage{control.Distill},
+			func(ctx context.Context, _ control.Assignment) (control.StageResult, error) {
+				result, err := worker.Drain(ctx)
+				return control.StageResult{Complete: result.Complete(), RetryAt: result.RetryAt}, err
+			})
+	}()
 
 	stopped := false
 	stop := func() {
@@ -60,9 +70,10 @@ func TestABusyWorkerStillReclaimsExpiredLeases(t *testing.T) {
 	pool := dbtest.Pool(t)
 
 	enqueue(t, pool, queue.Request{Kind: kind, TargetID: "evt-abandoned"})
-	abandoning := newClient(t, queue.Config{Kind: kind, Lease: time.Millisecond})
-	if got := claim(t, abandoning); len(got) != 1 || got[0].TargetID != "evt-abandoned" {
-		t.Fatalf("the staged claim = %v, want the one job, which is then abandoned", got)
+	abandoning := newClient(t, queue.Config{Kind: kind, Lease: 30 * time.Second})
+	abandoned := claim(t, abandoning)
+	if len(abandoned) != 1 || abandoned[0].TargetID != "evt-abandoned" {
+		t.Fatalf("the staged claim = %v, want the one job, which is then abandoned", abandoned)
 	}
 
 	var (
@@ -76,7 +87,6 @@ func TestABusyWorkerStillReclaimsExpiredLeases(t *testing.T) {
 		Kind:                kind,
 		Lease:               30 * time.Second,
 		MaintenanceInterval: 100 * time.Millisecond,
-		PollInterval:        time.Minute,
 	}, func(ctx context.Context, job queue.Job) error {
 		mu.Lock()
 		ran = append(ran, job.TargetID)
@@ -94,6 +104,13 @@ func TestABusyWorkerStillReclaimsExpiredLeases(t *testing.T) {
 		time.Sleep(2 * time.Millisecond)
 		return nil
 	})
+
+	poll.Until(t, "the worker to process fed jobs before lease expiry", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(ran) >= 3
+	})
+	expireLeases(t, abandoned...)
 
 	poll.Until(t, "the abandoned job to be reclaimed and re-run while the worker is busy", func() bool {
 		mu.Lock()
@@ -133,7 +150,6 @@ func TestAnIdleWorkerReclaimsAnExpiredLease(t *testing.T) {
 		Kind:                kind,
 		Lease:               30 * time.Second,
 		MaintenanceInterval: 100 * time.Millisecond,
-		PollInterval:        time.Minute,
 	}, func(_ context.Context, job queue.Job) error {
 		mu.Lock()
 		ran = append(ran, job.TargetID)
@@ -149,24 +165,17 @@ func TestAnIdleWorkerReclaimsAnExpiredLease(t *testing.T) {
 	stop()
 }
 
-func TestAWorkerStartsAJobItIsNotifiedOfWithoutWaitingForThePoll(t *testing.T) {
+func TestAdmittedWorkerStartsACommittedJob(t *testing.T) {
 	kind := newKind(t, false)
 	handled := make(chan queue.Job, 1)
 	stop := run(t, queue.Config{
-		Kind: kind, PollInterval: time.Minute, MaintenanceInterval: time.Minute,
+		Kind: kind, MaintenanceInterval: time.Minute,
 	}, func(_ context.Context, job queue.Job) error {
 		handled <- job
 		return nil
 	})
 
 	pool := dbtest.Pool(t)
-	poll.Until(t, "the worker to listen on its kind's channel", func() bool {
-		var listening bool
-		err := pool.QueryRow(t.Context(),
-			`SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE query ILIKE 'LISTEN %' AND strpos(query, $1) > 0)`,
-			kind.Channel()).Scan(&listening)
-		return err == nil && listening
-	})
 
 	enqueue(t, pool, queue.Request{Kind: kind, TargetID: "evt-1"})
 	select {
@@ -175,20 +184,19 @@ func TestAWorkerStartsAJobItIsNotifiedOfWithoutWaitingForThePoll(t *testing.T) {
 			t.Errorf("handled %+v, want the job that was enqueued, on attempt 1", job)
 		}
 	case <-time.After(30 * time.Second):
-		t.Fatal("the worker never handled the job; nothing woke it and the poll interval is a minute")
+		t.Fatal("the admitted worker never handled the committed job")
 	}
 
-	stop()
 	client := newClient(t, queue.Config{Kind: kind})
 	poll.Until(t, "the job to be recorded as done", func() bool { return stats(t, client).Done == 1 })
+	stop()
 }
 
 func TestAWorkerRetriesAFailingHandlerAndThenGivesUp(t *testing.T) {
 	kind := newKind(t, false)
 	var attempts atomic.Int64
 	run(t, queue.Config{
-		Kind: kind, MaxAttempts: 3, Backoff: time.Millisecond, MaxBackoff: 2 * time.Millisecond,
-		PollInterval: 20 * time.Millisecond, MaintenanceInterval: time.Minute,
+		Kind: kind, MaxAttempts: 3, Backoff: time.Millisecond, MaxBackoff: 2 * time.Millisecond, MaintenanceInterval: time.Minute,
 	}, func(context.Context, queue.Job) error {
 		attempts.Add(1)
 		return errors.New("the model refused")
@@ -210,12 +218,12 @@ func TestAWorkerRetriesAFailingHandlerAndThenGivesUp(t *testing.T) {
 	}
 }
 
-func TestAWorkerShuttingDownCancelsAndRecordsTheJobItWasRunning(t *testing.T) {
+func TestAWorkerShuttingDownLeavesTheAttemptForLeaseRecovery(t *testing.T) {
 	kind := newKind(t, false)
 	started := make(chan struct{})
 	var once sync.Once
 	stop := run(t, queue.Config{
-		Kind: kind, PollInterval: 20 * time.Millisecond, MaintenanceInterval: time.Minute,
+		Kind: kind, MaintenanceInterval: time.Minute,
 	}, func(ctx context.Context, _ queue.Job) error {
 		once.Do(func() { close(started) })
 		<-ctx.Done()
@@ -232,8 +240,8 @@ func TestAWorkerShuttingDownCancelsAndRecordsTheJobItWasRunning(t *testing.T) {
 	stop()
 	client := newClient(t, queue.Config{Kind: kind})
 	got := stats(t, client)
-	if got.Running != 0 || got.Pending != 1 {
-		t.Errorf("stats after a shutdown = %+v, want the job back in the queue rather than left running", got)
+	if got.Running != 1 || got.Done != 0 {
+		t.Errorf("stats after shutdown = %+v, want an unfinished attempt retained for lease recovery", got)
 	}
 }
 
@@ -244,8 +252,7 @@ func TestAWorkerStopsRunningAJobWhoseLeaseWasReclaimed(t *testing.T) {
 	var running atomic.Bool
 	run(t, queue.Config{
 		Kind: kind, Lease: 20 * time.Millisecond, MaxAttempts: 10,
-		Backoff: time.Second, MaxBackoff: time.Second,
-		PollInterval: 20 * time.Millisecond, MaintenanceInterval: time.Minute,
+		Backoff: time.Second, MaxBackoff: time.Second, MaintenanceInterval: time.Minute,
 	}, func(ctx context.Context, _ queue.Job) error {
 		if !running.CompareAndSwap(false, true) {
 			return nil

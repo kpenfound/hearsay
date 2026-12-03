@@ -28,10 +28,10 @@ func listenForRelease(t *testing.T, kind queue.Kind) *pgx.Conn {
 	return conn
 }
 
-func TestHoldCompletionNotifiesOnlyOnCommitAndWakesWorker(t *testing.T) {
+func TestHoldCompletionNotifiesOnlyOnCommitAndReleasesAdmittedWork(t *testing.T) {
 	pool := dbtest.Pool(t)
 	kind := newKind(t, true)
-	cfg := queue.Config{Kind: kind, Lease: 30 * time.Second, PollInterval: 20 * time.Second}
+	cfg := queue.Config{Kind: kind, Lease: 30 * time.Second}
 	client, err := queue.New(pool, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -98,10 +98,10 @@ func TestHoldCompletionNotifiesOnlyOnCommitAndWakesWorker(t *testing.T) {
 	select {
 	case acquired := <-claimed:
 		if acquired.Sub(released) > time.Second {
-			t.Fatalf("claim took %s with a 20s poll floor", acquired.Sub(released))
+			t.Fatalf("claim took %s after admitting released work", acquired.Sub(released))
 		}
 	case <-wait.Done():
-		t.Fatal("worker waited for the polling floor after a committed hold release")
+		t.Fatal("admitted worker did not claim the committed hold release")
 	}
 }
 

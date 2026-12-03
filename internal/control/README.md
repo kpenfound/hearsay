@@ -61,3 +61,27 @@ the HTTP protocol sends fixed safe error codes without underlying storage detail
 A transport error after acceptance is uncertain: retry the original identity,
 never a newly generated one. See [the inbox contract](../inbox/README.md) for
 retention, crash guarantees and backup/recovery.
+
+## Execute admitted work
+
+`RunParticipant` waits on durable `stage_assignments` keyed by participant name.
+Assignments require a unique ID, window ID, matching participant, supported stage,
+current nonzero fence and finite future `ExpiresAt`. The worker services are
+`distiller` and `assert-worker`; they accept their own processing stage and
+`housekeeping`. The coordinator owns order, cutoff barriers and recovery timing.
+
+A participant takes an exclusive durable execution lease before running its
+handler. Replicas wait for its release or expiry. Handlers inherit the assignment
+deadline and join all owned work before returning. While work is active, checks
+against the private boundary cancel it on revocation, fence change or lost contact.
+`Check` also verifies admission at business IO and transaction commit boundaries.
+There is no Postgres activity in the wait for an assignment.
+
+Completion includes committed business evidence and, for deferred work, `RetryAt`.
+The assignment version, completion and execution release commit atomically under
+the current fence. An expired or failed execution cannot report success; a revoked
+assignment cannot publish its completion. A response lost after commit is recovered
+by reading the durable completion on restart. Uncertain execution acquisition or
+an interrupted process can hold its lease until expiry, after which an admitted
+recovery resumes idempotent business work. Recovery uses a new assignment ID for
+deferred work and preserves the window and cutoff according to coordinator policy.

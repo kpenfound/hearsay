@@ -102,7 +102,7 @@ Design points:
 - A markdown document is partitioned at headings, including nested headings. The material before the first heading (or the whole page without headings) is an intro section. Each section is independently distilled as `wiki_section`; unchanged sections may retain provenance to an earlier L0 revision that contains the same text. A changed source ACL refreshes every current section.
 - Chat conversations also emit bursts (single-author runs that pass rarity and length gates) so tangent facts survive summarization.
 - A secrets and PII scrub runs before `text` is written.
-- The distiller is stateless and idempotent. Any L1 doc can be regenerated from its `l0_refs`. Distillation is debounced per document across all sources: `HEARSAY_DISTILL_QUIET` (default `30s`, `0` disables) waits for a quiet period, capped by `HEARSAY_DISTILL_MAX_DELAY` (default `5m`) from the first enqueue. A due job stays due; the worker claims it at a following poll.
+- The distiller is stateless and idempotent. Any L1 doc can be regenerated from its `l0_refs`. Distillation is debounced per document across all sources: `HEARSAY_DISTILL_QUIET` (default `30s`, `0` disables) waits for a quiet period, capped by `HEARSAY_DISTILL_MAX_DELAY` (default `5m`) from the first enqueue. A due job stays due; an admitted worker waits for its due time within the stage deadline.
 
 ## L2: the graph
 
@@ -299,7 +299,7 @@ Exposed over MCP and HTTP. Deliberately small.
 |`get_l1(id)`, `get_l0(id)`|Follow a pointer|
 |`get_session(assertion)`|Follow an assertion event to its ordered agent-session trace and audits|
 |`search(scope, query, limit?, since?, until?)`|Hybrid retrieval over L1 (embeddings, full text, rank fusion). Full text matches a document's `raw_text` and its distilled summary and outcome, so a distillation is found with no `embed` tier. `since` and `until` (RFC 3339) keep the documents created before `until` and last active at or after `since`; a malformed timestamp or `since` later than `until` is refused as invalid (400, code `invalid_request`). Returns documents, not answers, and `truncated`. See [Search](#search)|
-|`watch(scope, filter)`|Subscribe to new events on a scope once distilled. Notification only; consumers decide what to do. The per-document debounce can add up to the maximum delay before distillation becomes due, on top of worker poll and distillation time|
+|`watch(scope, filter)`|Subscribe to new events on a scope once distilled. Notification only; consumers decide what to do. The per-document debounce can add up to the maximum delay before distillation becomes due, on top of window admission and distillation time|
 |`assert(topic, position, evidence)`|Write a stance as an L0 event. Agents are principals|
 |`decide(decision_id, action, stance_id \| gesture_id)`|A person's own ratify, demote or undo of one stance, optionally carried by an agent. Writes the gesture ledger, no L0 event, and calls no model ([The `decide` call](#the-decide-call))|
 |`coverage(event_ids)`|Whether Hearsay covers each of up to 100 conversation message events: `pending`, `covered` with the ids of the current documents citing it, or `excluded`. Decided from the published distillation record, the current documents and deletions; holds no state and calls no model ([The `coverage` call](#the-coverage-call))|
@@ -497,6 +497,18 @@ Four processes:
 - Distiller. L0 to L1. Stateless, parallel, retryable. Cheap model. Distillation is debounced per document in the queue, with `HEARSAY_DISTILL_QUIET` (default `30s`, `0` disables) and `HEARSAY_DISTILL_MAX_DELAY` (default `5m`, measured from the first enqueue). The pump enqueues in the transaction that saves its feed cursor, so `watch` withholds events while a distill job is unfinished. Operator deletion and waiting GitHub commands expedite pending distillation; later events never postpone an already-due job.
 - Assertion worker. L1 to L2. Serialized per scope. Better model, low volume.
 - API. Bundle assembly, MCP and HTTP endpoints, interface adapters, audit.
+
+Distiller and assertion services wait on the private control boundary for bounded
+stage assignments. Feed pumps, hierarchy/reaction/command followers, entity seeding,
+sweeps, job retries and queue maintenance access Postgres only during admission.
+Their feed cursors commit with the jobs or graph updates they imply. Active job
+attempts retain heartbeats, per-key serialization and lease-checked write
+transactions. Drains include initial debounce deadlines in the same stage and
+report committed progress, deferred retry times or failures. The coordinator
+admits recovery; workers hold no Postgres listener or background polling loop
+between assignments. Losing admission cancels and joins all owned processing
+before a completion can be reported.
+
 
 Self-hosted per organization. Containers, one compose file to start, and a Helm chart for Kubernetes.
 

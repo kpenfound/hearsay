@@ -78,3 +78,12 @@ With no participant supplied, the service admits no replay itself. Admission and
 replay guard dependencies fence security-sensitive changes through local commit
 and replay completion. Scheduling, source checkpoints and other service stages
 have their own owners.
+
+Distiller and assertion services execute database work only during private stage
+admission. Distillation drains its feed pump before its queue. Assertion seeds
+entities, drains hierarchy, gesture and command followers, sweeps missing work and
+drains its queue. Both expose committed evidence and deferred work to the
+coordinator and perform queue retention/reclamation in admitted housekeeping.
+Waiting for the next assignment uses durable private state subscriptions without
+Postgres listeners or polling. Explicit synchronous mutations keep their existing
+transaction and serial-key contracts.

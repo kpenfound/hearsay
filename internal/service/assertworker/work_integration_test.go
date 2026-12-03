@@ -36,7 +36,7 @@ func TestWorkEntitiesAtStartupAndWhileFollowing(t *testing.T) {
 						t.Fatal(err)
 					}
 				} else {
-					f := assertworker.NewFollower(pool, repo, time.Millisecond, l0.MaxLimit)
+					f := assertworker.NewFollower(pool, repo, l0.MaxLimit)
 					poll.Until(t, "the follower to process every appended event", func() bool {
 						n, err := f.Once(ctx)
 						if err != nil {

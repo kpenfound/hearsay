@@ -461,12 +461,21 @@ func (c *Client) Reclaim(ctx context.Context) (Reclaimed, error) {
 }
 
 const purgeSQL = `
-DELETE FROM queue_job
-WHERE kind = $1 AND state = 'done' AND finished_at < now() - make_interval(secs => $2)`
+DELETE FROM queue_job completed
+WHERE kind = $1 AND state = 'done' AND finished_at < now() - make_interval(secs => $2)
+  AND (last_error IS NOT NULL
+       OR NOT EXISTS (
+           SELECT 1 FROM queue_job failed
+           WHERE failed.kind = completed.kind AND failed.target_id = completed.target_id
+             AND failed.state = 'failed' AND failed.id < completed.id)
+       OR EXISTS (
+           SELECT 1 FROM queue_job newer
+           WHERE newer.kind = completed.kind AND newer.target_id = completed.target_id
+             AND newer.state = 'done' AND newer.last_error IS NULL AND newer.id > completed.id))`
 
 // Purge deletes this kind's done jobs older than Config.Retention and reports
-// how many went. Failed jobs are kept however old they are — they are the
-// record of what did not happen.
+// how many went. Failed jobs and the latest successful job resolving an older
+// failure are retained as completion evidence.
 func (c *Client) Purge(ctx context.Context) (int64, error) {
 	tag, err := c.pool.Exec(ctx, purgeSQL, c.cfg.Kind.Name, c.cfg.Retention.Seconds())
 	if err != nil {

@@ -514,7 +514,8 @@ current one first.
 go run ./cmd/hearsay distiller --config ./config    # L0 to L1, until you stop it
 ```
 
-The distiller is two loops over one database. The pump reads the L0 change feed
+The distiller waits on the private control boundary for stage admission. During
+an admitted stage the pump reads the L0 change feed
 and enqueues a `distill` job for the document each event belongs to; the worker
 claims those jobs and builds L1 documents. Threads can also produce chat
 bursts, wiki pages split at headings, and transcripts take a segmentation call
@@ -560,21 +561,21 @@ two jobs that run at once never touch the same topic. The worker
 shows the `assert` tier the topics the document may be continuing — reference
 overlap first, then shared words in the distillations (`l2.Store.TopicsByText`,
 which needs no `embed` tier), then embedding similarity where there is one, and only topics everyone who may
-read the document may read — and appends a stance to one or opens a new one. At
-startup it seeds `l2_entities` from `code/`, and from the root directories and
+read the document may read — and appends a stance to one or opens a new one. During
+an admitted assertion stage it seeds `l2_entities` from `code/`, and from the root directories and
 CODEOWNERS files of the GitHub repositories `code/` names (read with the
 source's token, which the worker's environment must carry), and from the
 tracker hierarchy L0 holds: an issue `part_of` its parent, in a repository a
 scope's tracker maps. It enqueues every such document it has not read, which is
-what picks up documents written before it was deployed. Between startups it
+what picks up documents written before it was deployed. During admission it
 follows the L0 change feed (consumer `assert-worker:hierarchy`) and places each
 tracker item again when its issue changes, with no model call.
 
 The API's `assert` call enqueues the same kind of job, in the transaction that
 writes an agent's L0 `assertion` event, under the scope of the topic it names;
 its target is the event. The worker appends that stance with no model call:
-class `agent`, authored by the agent, evidence the L1 documents it cites. At
-startup it also enqueues every `assertion` event no stance was appended from.
+class `agent`, authored by the agent, evidence the L1 documents it cites. During
+admission it also enqueues every `assertion` event no stance was appended from.
 
 Four rules to know before changing it:
 

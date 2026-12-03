@@ -85,7 +85,7 @@ func item(n string) string { return "tracker:" + hierarchySource + ":acme/api#" 
 
 func follow(t *testing.T, pool *pgxpool.Pool, repo config.Repo) {
 	t.Helper()
-	f := assertworker.NewFollower(pool, repo, time.Millisecond, l0.MaxLimit)
+	f := assertworker.NewFollower(pool, repo, l0.MaxLimit)
 	for {
 		n, err := f.Once(t.Context())
 		if err != nil {
@@ -174,7 +174,7 @@ func TestASubIssueInheritsItsParentsStances(t *testing.T) {
 			want: []string{"readiness is its own endpoint"},
 		},
 	}
-	f := assertworker.NewFollower(pool, repo, time.Millisecond, l0.MaxLimit)
+	f := assertworker.NewFollower(pool, repo, l0.MaxLimit)
 	for _, step := range steps {
 		var held pgx.Tx
 		if step.file == "issues.edited.sub_issue" {

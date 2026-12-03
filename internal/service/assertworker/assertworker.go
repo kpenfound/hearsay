@@ -8,10 +8,10 @@
 // document whose outcome enters the pipeline, and the API one in the
 // transaction that writes an agent's L0 `assertion` event, keyed by its topic's
 // scope; this package claims them. An assertion becomes a stance with no model
-// call. At startup it seeds the entity map from configuration, the
+// call. During admission it seeds the entity map from configuration, the
 // repositories it names ([Repos]) and the tracker and work declarations L0
 // holds ([Placements]), and enqueues every such document it has not read yet.
-// Between startups the [Follower] keeps the tracker and work hierarchy in step
+// The admitted [Follower] keeps the tracker and work hierarchy in step
 // with the L0 change feed, and the [CommandFollower] puts each GitHub
 // `/hearsay` comment command, and each deletion of one, on the queue, where it
 // is run under its scope's key and answered with one reply comment.
@@ -21,23 +21,23 @@
 // code that decides from its answers, and the loop. A failed model or Jev call
 // fails the job, and the queue retries it.
 //
-// Health probes are served on :8083 by default; readiness checks the database
-// and schema.
+// Health probes are served on :8083 by default.
 package assertworker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"strings"
-	"sync"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/kpenfound/hearsay/internal/config"
 	"github.com/kpenfound/hearsay/internal/connector"
+	"github.com/kpenfound/hearsay/internal/control"
 	"github.com/kpenfound/hearsay/internal/inbox"
 	"github.com/kpenfound/hearsay/internal/l0"
 	"github.com/kpenfound/hearsay/internal/l1"
@@ -87,9 +87,8 @@ type Deps struct {
 	Replies Replies
 }
 
-// Run seeds the entity map, enqueues what has not been read, and works the
-// queue, follows the tracker hierarchy and GitHub commands until ctx is
-// cancelled. It returns nil when it stops that way.
+// Run waits for private stage admissions and serves probes until cancellation.
+// Seeding, sweeps, feed followers, jobs and maintenance run only during admission.
 func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 	if deps.Control == nil {
 		backend, _, err := service.OpenControl(ctx, cfg, false)
@@ -112,11 +111,15 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 	}
 	if deps.LLM == nil {
 		log.WarnContext(ctx, "no model tiers: nothing is asserted, pass --config")
-		if err := probes(ctx); err != nil {
-			return err
-		}
-		log.InfoContext(ctx, "assertion worker stopped")
-		return nil
+		return service.RunAll(ctx, map[string]service.RunFunc{
+			"probes": probes,
+			"stages": func(ctx context.Context) error {
+				return control.RunParticipant(ctx, deps.Control, Name, []control.Stage{control.Assert, control.Housekeeping},
+					func(context.Context, control.Assignment) (control.StageResult, error) {
+						return control.StageResult{Code: "model_unavailable"}, nil
+					})
+			},
+		})
 	}
 	if deps.Judgments == nil {
 		return errNoJev
@@ -126,56 +129,77 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 		return err
 	}
 	asserter.WithJudgments(deps.Judgments)
-	if _, err := SeedEntities(ctx, deps.Pool, cfg.Repo, deps.Repos); err != nil {
-		return stopping(ctx, err)
-	}
-	enqueued, err := Sweep(ctx, deps.Pool, cfg.Repo)
-	if err != nil {
-		return stopping(ctx, err)
-	}
 	worker, err := queue.NewWorker(deps.Pool, queue.Config{Kind: l2.AssertKind()}, asserter.Handle)
 	if err != nil {
 		return err
 	}
 	asserter.WithReplies(deps.Replies)
-	follower := NewFollower(deps.Pool, cfg.Repo, 0, 0)
+	follower := NewFollower(deps.Pool, cfg.Repo, 0)
 	gestures := NewGestureFollower(deps.Pool, cfg.Repo, deps.Connectors)
-	commands := NewCommandFollower(deps.Pool, cfg.Repo, 0, 0)
-	log.InfoContext(ctx, "assertion worker started", "config_digest", cfg.Repo.Digest, "swept", enqueued)
+	commands := NewCommandFollower(deps.Pool, cfg.Repo, 0)
+	log.InfoContext(ctx, "assertion worker started", "config_digest", cfg.Repo.Digest)
 
-	ctx, stop := context.WithCancel(ctx)
-	defer stop()
-	loops := map[string]func(context.Context) error{
-		"probes":    probes,
-		"worker":    worker.Run,
-		"hierarchy": follower.Run,
-		"gestures":  gestures.Run,
-		"commands":  commands.Run,
-	}
-	errs := make([]error, 0, len(loops))
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	for name, loop := range loops {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			defer stop()
-			if err := loop(ctx); err != nil {
-				mu.Lock()
-				errs = append(errs, fmt.Errorf("%s: %w", name, err))
-				mu.Unlock()
-			}
-		}()
-	}
-	wg.Wait()
-	return errors.Join(errs...)
+	return service.RunAll(ctx, map[string]service.RunFunc{
+		"probes": probes,
+		"stages": func(ctx context.Context) error {
+			return control.RunParticipant(ctx, deps.Control, Name, []control.Stage{control.Assert, control.Housekeeping},
+				func(ctx context.Context, assignment control.Assignment) (control.StageResult, error) {
+					evidence := StageEvidence{Followers: map[string]int{}}
+					if assignment.Stage == control.Housekeeping {
+						jobs, err := worker.Maintain(ctx)
+						evidence.Jobs = jobs
+						return evidence.result(), err
+					}
+					entities, err := SeedEntities(ctx, deps.Pool, cfg.Repo, deps.Repos)
+					if err != nil {
+						return evidence.result(), err
+					}
+					evidence.Entities = entities
+					for _, follower := range []struct {
+						name string
+						once func(context.Context) (int, error)
+					}{{"hierarchy", follower.Once}, {"gestures", gestures.Once}, {"commands", commands.Once}} {
+						for {
+							n, err := follower.once(ctx)
+							if err != nil {
+								return evidence.result(), err
+							}
+							evidence.Followers[follower.name] += n
+							if n == 0 {
+								break
+							}
+						}
+					}
+					enqueued, err := Sweep(ctx, deps.Pool, cfg.Repo)
+					evidence.Swept = enqueued
+					if err != nil {
+						return evidence.result(), err
+					}
+					evidence.Jobs, err = worker.Drain(ctx)
+					return evidence.result(), err
+				})
+		},
+	})
 }
 
-func stopping(ctx context.Context, err error) error {
-	if ctx.Err() != nil {
-		return nil
+// StageEvidence contains committed follower progress and queue completion status.
+type StageEvidence struct {
+	Entities  int               `json:"entities"`
+	Swept     int               `json:"swept"`
+	Followers map[string]int    `json:"followers"`
+	Jobs      queue.DrainResult `json:"jobs"`
+}
+
+func (e StageEvidence) result() control.StageResult {
+	data, _ := json.Marshal(e)
+	code := ""
+	if !e.Jobs.Complete() {
+		code = "work_deferred"
+		if e.Jobs.Failed > 0 {
+			code = "jobs_failed"
+		}
 	}
-	return err
+	return control.StageResult{Complete: e.Jobs.Complete(), Code: code, Evidence: data, RetryAt: e.Jobs.RetryAt}
 }
 
 // SeedEntities writes the entity map configuration describes, with the tracker
@@ -203,7 +227,7 @@ func SeedEntities(ctx context.Context, pool *pgxpool.Pool, repo config.Repo, rea
 	if err != nil {
 		return 0, err
 	}
-	err = pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+	err = queue.InJobTransaction(ctx, pool, func(tx pgx.Tx) error {
 		graph := l2.New(tx)
 		if err := graph.ReplaceSeeded(ctx, entities); err != nil {
 			return err

@@ -174,7 +174,7 @@ func (d *Distiller) distillConversation(ctx context.Context, result Result, sour
 	if len(lines) > 0 {
 		container, touches = lines[0].Event.Payload.Container.NativeID, lines[0].Event.Payload.Touches
 	}
-	err = pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+	err = queue.InJobTransaction(ctx, d.pool, func(tx pgx.Tx) error {
 		_, now, err := conversationLines(ctx, l0.New(tx), source, thread)
 		if err != nil {
 			return err

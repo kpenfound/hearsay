@@ -13,6 +13,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kpenfound/hearsay/internal/config"
+	"github.com/kpenfound/hearsay/internal/control"
+	"github.com/kpenfound/hearsay/internal/control/controltest"
+	"github.com/kpenfound/hearsay/internal/service/assertworker"
+	"github.com/kpenfound/hearsay/internal/service/distiller"
 	"github.com/kpenfound/hearsay/internal/telemetry/logtest"
 )
 
@@ -72,12 +77,14 @@ func (r *e2eRun) startAll(dir string, probes ...string) (stop func(), distillerA
 			"--data-dir", dataDir, "--data-retained", "--deployment", "e2e", "--control-listen", controlAddr,
 			"--distiller-listen", distillerAddr, "--assert-worker-listen", assertAddr, "--log-format", "json"}, io.Discard, r.stderr)
 	}()
+	stopAdmissions := func() {}
 	stopped := false
 	stop = func() {
 		if stopped {
 			return
 		}
 		stopped = true
+		stopAdmissions()
 		cancel()
 		select {
 		case err := <-done:
@@ -109,6 +116,18 @@ func (r *e2eRun) startAll(dir string, probes ...string) (stop func(), distillerA
 			})
 		}
 	}
+	cfg := config.Default()
+	if err := loadConfig(t.Context(), &cfg, dir); err != nil {
+		t.Fatal(err)
+	}
+	backend, err := control.NewClient("http://"+controlAddr, os.Getenv("HEARSAY_CONTROL_TOKEN"),
+		control.Identity{Deployment: "e2e", ConfigDigest: cfg.Repo.Digest})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopAdmissions = controltest.Start(t, backend,
+		controltest.Participant{Name: distiller.Name, Stage: control.Distill},
+		controltest.Participant{Name: assertworker.Name, Stage: control.Assert})
 	return stop, distillerAddr, assertAddr
 }
 

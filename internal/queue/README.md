@@ -4,8 +4,8 @@ The job queue. One Postgres, no broker.
 
 **Belongs here:** enqueue (transactional, deduplicating on `(kind, target_id)`
 while a job is pending), per-target debounce and expedite, the two claim paths
-and the hold, retries with backoff, the dead letter path, `LISTEN`/`NOTIFY` plus the polling floor, and
-the worker loop.
+and the hold, retries with backoff, the dead letter path, transactional notifications,
+and finite worker drains.
 
 **Does not belong here:** job handlers. What a `distill` or `assert` job does
 belongs to the service that owns it. And no SQL against the queue tables from
@@ -23,7 +23,7 @@ A producer enqueues in the transaction that causes the job, so a job cannot
 exist for a write that rolled back:
 
 ```go
-kind := queue.Kind{Name: "distill"}                          // declared once
+kind := queue.Kind{Name: "distill"}
 _, err := queue.Enqueue(ctx, tx, queue.Request{Kind: kind, TargetID: eventID})
 ```
 
@@ -57,18 +57,35 @@ exists (even if already due), notify that kind's channel on commit, and return
 false without changing anything when none exists. Neither touches running
 jobs. Enqueue notifications likewise commit with the write. Job completion, including
 an external hold completed through `CompleteIn`, notifies the kind on commit too:
-failure and lease reclamation announce released keys as well. A
-later job whose enqueue arrived while its key was busy need not wait a full
-polling interval after the key is released. A rolled-back completion announces
-nothing. There is no timer
-for jobs becoming due: the existing worker poll picks them up.
+failure and lease reclamation announce released keys as well. A rolled-back
+completion announces nothing. Workers open no dedicated listener: the coordinator
+admits finite drains through the private control boundary.
 
-A consumer runs a worker for one kind:
+A consumer drains one kind within an admitted stage:
 
 ```go
 worker, err := queue.NewWorker(pool, queue.Config{Kind: kind, Concurrency: 8}, handle)
-err = worker.Run(ctx)   // returns nil when ctx is cancelled
+result, err := worker.Drain(ctx)
 ```
+
+`Drain` processes batches with the configured concurrency and renews each active
+job's lease. It waits for initial `run_after` and debounce deadlines within the
+assignment deadline. Pending retries, terminal failures and externally held jobs
+return incomplete evidence with the next due time so the coordinator can decide
+when to admit recovery. An empty immediate claim alone does not establish completion.
+`Maintain` performs reclamation and retention during admitted housekeeping.
+Neither operation leaves a background timer, handler, heartbeat or listener running.
+
+`DrainResult` distinguishes successful completions, retries and remaining work.
+Its `Complete` method requires a confirmed queue status with no pending, running
+or unresolved failed jobs. A later successful job for the same target resolves an
+older failure for completion purposes. Retention keeps the latest such success
+alongside the failed rows so housekeeping cannot erase the recovery evidence.
+
+Handlers commit their business writes through `InJobTransaction`, which locks
+and verifies the active job attempt's live lease and checks the assignment before
+commit. Cancellation joins handlers and heartbeats without reporting unfinished
+attempts through a detached context; later admission recovers expired leases.
 
 `queue.Client` is what the worker is built on — `Claim`, `Complete`, `Fail`,
 `Heartbeat`, `Reclaim`, `Purge`, `List` and `Stats` — and is also how an
@@ -79,8 +96,8 @@ the key instead of enqueuing, and ends the hold in the transaction that does
 the work, which rolls back if the hold was lost:
 
 ```go
-job, err := client.Hold(ctx, scope, target)       // a running job, once the key is free
-ok, err := client.CompleteIn(ctx, tx, job)        // in the work's transaction
+job, err := client.Hold(ctx, scope, target)
+ok, err := client.CompleteIn(ctx, tx, job)
 ```
 
 `Unfinished` tells a reader of what jobs write which targets still have work to land. Every `Config` field may be left

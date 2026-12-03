@@ -37,24 +37,26 @@ type Window struct {
 
 // Assignment admits bounded work to a named participant.
 type Assignment struct {
-	ID                  string `json:"id"`
-	WindowID            string `json:"window_id"`
-	Cutoff              uint64 `json:"cutoff"`
-	Stage               Stage  `json:"stage"`
-	Participant         string `json:"participant"`
-	Fence               uint64 `json:"fence"`
-	InvalidationVersion uint64 `json:"invalidation_version"`
+	ExpiresAt           time.Time `json:"expires_at"`
+	ID                  string    `json:"id"`
+	WindowID            string    `json:"window_id"`
+	Cutoff              uint64    `json:"cutoff"`
+	Stage               Stage     `json:"stage"`
+	Participant         string    `json:"participant"`
+	Fence               uint64    `json:"fence"`
+	InvalidationVersion uint64    `json:"invalidation_version"`
 }
 
 // Completion reports either confirmed completion or blocked work, with safe evidence.
 type Completion struct {
-	AssignmentID string `json:"assignment_id"`
-	WindowID     string `json:"window_id"`
-	Participant  string `json:"participant"`
-	Fence        uint64 `json:"fence"`
-	Complete     bool   `json:"complete"`
-	Code         string `json:"code,omitempty"`
-	Evidence     []byte `json:"evidence,omitempty"`
+	RetryAt      time.Time `json:"retry_at,omitempty"`
+	AssignmentID string    `json:"assignment_id"`
+	WindowID     string    `json:"window_id"`
+	Participant  string    `json:"participant"`
+	Fence        uint64    `json:"fence"`
+	Complete     bool      `json:"complete"`
+	Code         string    `json:"code,omitempty"`
+	Evidence     []byte    `json:"evidence,omitempty"`
 }
 
 // Invalidation carries a monotonic trusted authorization or deletion version.
