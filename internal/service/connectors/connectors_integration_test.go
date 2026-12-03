@@ -16,6 +16,7 @@ import (
 	"github.com/kpenfound/hearsay/internal/connector"
 	"github.com/kpenfound/hearsay/internal/db"
 	"github.com/kpenfound/hearsay/internal/db/dbtest"
+	"github.com/kpenfound/hearsay/internal/inbox"
 	"github.com/kpenfound/hearsay/internal/l0"
 	"github.com/kpenfound/hearsay/internal/poll"
 	"github.com/kpenfound/hearsay/internal/service/connectors"
@@ -207,7 +208,12 @@ func TestTheServiceRecordsAndAppliesACommand(t *testing.T) {
 			src := connector.SourceConfig{ID: id, Type: connector.FakeType, Containers: []string{"C123"}, Refresh: time.Hour, ReadOnly: tt.readOnly}
 			cfg := &config.Config{Repo: config.Repo{Sources: []connector.SourceConfig{src}}}
 			fake := connector.NewFake(src)
-			addr, stop := run(t, cfg, connectors.Deps{Pool: pool, Registry: fakeRegistry(t, map[string]connector.Connector{id: fake})})
+			local, err := inbox.Open(t.Context(), inbox.Options{Directory: t.TempDir(), Deployment: "test", ConfigDigest: "digest", MaxBytes: 1 << 20, MaxPending: 10, MaxPayload: 1 << 16, OutcomeRetention: time.Hour})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = local.Close() }()
+			addr, stop := run(t, cfg, connectors.Deps{Pool: pool, Control: local, Registry: fakeRegistry(t, map[string]connector.Connector{id: fake})})
 			defer func() {
 				if err := stop(); err != nil {
 					t.Errorf("Run() = %v, want nil", err)
@@ -238,6 +244,9 @@ func TestTheServiceRecordsAndAppliesACommand(t *testing.T) {
 				if got.Outcome != tt.want {
 					t.Errorf("the result is %+v, want %s", got, tt.want)
 				}
+			}
+			if stats, err := local.Stats(t.Context()); err != nil || stats.Sequence != 0 || stats.Pending != 0 {
+				t.Fatalf("synchronous command queued ingestion: %+v, %v", stats, err)
 			}
 			if got := artifactsIn(t, store, id); !slices.Equal(got, tt.recorded) {
 				t.Errorf("L0 holds %v, want %v", got, tt.recorded)

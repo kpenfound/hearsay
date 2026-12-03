@@ -102,7 +102,7 @@ func (r *Runtime) resyncPass(ctx context.Context, h *hosted, rs Resyncer, check 
 		public, err := rs.Public(ctx, e.Container)
 		if err == nil && !public {
 			log.InfoContext(ctx, "container is no longer public and L0 serves it as public: a re-sync is owed", "container", e.Container)
-			if err = r.opts.Resyncs.Owe(ctx, h.src.ID, e.Container); err == nil {
+			if err = h.gate.RequestResync(ctx, e.Container); err == nil {
 				progress = true
 			}
 		}

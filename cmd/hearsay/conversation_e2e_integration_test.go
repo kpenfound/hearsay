@@ -19,14 +19,9 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/kpenfound/hearsay/internal/bundle"
-	"github.com/kpenfound/hearsay/internal/config"
 	"github.com/kpenfound/hearsay/internal/connector/conversation"
-	"github.com/kpenfound/hearsay/internal/connector/ingress"
-	"github.com/kpenfound/hearsay/internal/control"
-	"github.com/kpenfound/hearsay/internal/db"
+	"github.com/kpenfound/hearsay/internal/connector/push"
 	"github.com/kpenfound/hearsay/internal/db/dbtest"
-	"github.com/kpenfound/hearsay/internal/inbox"
-	"github.com/kpenfound/hearsay/internal/l0"
 	"github.com/kpenfound/hearsay/internal/l1"
 	"github.com/kpenfound/hearsay/internal/service/api"
 )
@@ -295,38 +290,8 @@ func TestConversationMemoryEndToEnd(t *testing.T) {
 		}
 		return m
 	}
-	repo, err := config.Load(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	backend, err := control.NewClient("http://"+r.controlAddr, "e2e-private-service-credential-32bytes", control.Identity{Deployment: "e2e", ConfigDigest: repo.Digest})
-	if err != nil {
-		t.Fatal(err)
-	}
-	replayPool, err := db.Connect(t.Context(), database)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(replayPool.Close)
-	var conv *conversation.Connector
-	for _, src := range repo.Sources {
-		if src.ID == "kern" {
-			conv, err = conversation.New(src, repo.Principals, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	if conv == nil {
-		t.Fatal("conversation source is not configured")
-	}
-	writer := &ingress.PostgresWriter{Pool: replayPool, Replay: func(ctx context.Context, tx pgx.Tx, kind string, env ingress.Envelope) (inbox.Outcome, error) {
-		if kind != conversation.AcceptanceKind || env.Source != "kern" {
-			return inbox.Outcome{}, fmt.Errorf("unexpected ingestion payload %s from %s", kind, env.Source)
-		}
-		return conv.ReplayAccepted(ctx, l0.New(tx), env.Caller, env.Payload)
-	}}
-	drainer := ingress.Drainer{Backend: backend, Writer: writer}
+	drainer := r.ingestion(dir, database)
+	backend := drainer.Backend
 	hook := func(body map[string]any) (int, string) {
 		t.Helper()
 		code, raw := postTo("kern", tokens["kern"], body)
@@ -446,6 +411,17 @@ func TestConversationMemoryEndToEnd(t *testing.T) {
 	})
 	if code != http.StatusAccepted {
 		t.Fatalf("POST /hooks/tracker = %d %s", code, body)
+	}
+	var ticketReceipt push.Queued
+	if err := json.Unmarshal([]byte(body), &ticketReceipt); err != nil || ticketReceipt.Status != "queued" || ticketReceipt.Receipt.ID == "" {
+		t.Fatalf("POST /hooks/tracker = %s, %v; want queued receipt", body, err)
+	}
+	ticketCutoff, err := backend.CaptureCutoff(t.Context(), ticketReceipt.Receipt.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result, err := drainer.DrainThrough(t.Context(), ticketCutoff, 0); err != nil || !result.Complete() {
+		t.Fatalf("explicit tracker ingestion drain = %+v, %v", result, err)
 	}
 	var topicID, ticketDoc, ticketPosition string
 	eventually("the ticket's stance opens the shared topic", 3*time.Minute, func() string {

@@ -3,6 +3,7 @@ package connector
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -57,11 +58,15 @@ type RuntimeOptions struct {
 	// Registry is what builds a connector for each source. A source whose type
 	// no factory claims is a startup failure.
 	Registry *Registry
-	// Sink is where events land, once the gate has passed them. It is the L0
-	// store in a process and a [Recorder] in a test. It is required.
+	// Sink supplies authoritative reads and synchronous command writes. It is
+	// required; asynchronous emissions use Acceptance when supplied.
 	Sink Sink
-	// Acceptance supplies durable queues for asynchronous push sources.
+	// Acceptance supplies durable queues for push, poll, stream and backfill emissions.
 	Acceptance AcceptanceFactory
+	// Windowed confines authoritative polling, backfill and resync to RunSources.
+	Windowed bool
+	// ResyncAdmission invalidates a container before its obligation is recorded.
+	ResyncAdmission func(context.Context, string, string, func(context.Context) error) error
 	// Cursors is where backfill positions are kept. A nil store drives no
 	// backfill at all: rather than walk a source's history from the beginning
 	// on every restart, the runtime says so and polls only.
@@ -71,10 +76,8 @@ type RuntimeOptions struct {
 	// asking for one is told so, rather than starting a walk a restart would
 	// lose.
 	Resyncs ResyncStore
-	// Exposure is what the runtime reads at startup to find a container L0
-	// still serves as public, so that a re-sync nobody asked for — the change
-	// was never delivered, or its delivery failed — is still owed. Nil skips
-	// that check and says so.
+	// Exposure discovers containers L0 still serves as public during admitted
+	// source work when Windowed is set. Nil skips exposure discovery.
 	Exposure ExposureReader
 	// Lookup resolves the environment variable a secret names. Nil is
 	// [os.LookupEnv], which is what a process uses; a test passes its own
@@ -224,9 +227,10 @@ type hosted struct {
 // It is the supervision the connector contract leaves to Hearsay. What may be
 // written is the [Gate]'s, and every connector here writes through one.
 type Runtime struct {
-	opts  RuntimeOptions
-	conns []*hosted
-	mux   *http.ServeMux
+	opts     RuntimeOptions
+	conns    []*hosted
+	mux      *http.ServeMux
+	sourceMu sync.Mutex
 
 	closeOnce sync.Once
 	closeErr  error
@@ -265,14 +269,34 @@ func NewRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 			return nil, r.abandon(ctx, err)
 		}
 		h := &hosted{src: src, conn: conn, gate: NewGate(opts.Sink, src.ID, conn.Describe(), allow)}
+		if opts.Acceptance != nil {
+			h.gate.acceptance = opts.Acceptance(src.ID, "ingest.event", func(_ string, raw []byte) error {
+				var ev Event
+				if err := json.Unmarshal(raw, &ev); err != nil {
+					return fmt.Errorf("decoding accepted event: %w", err)
+				}
+				if ev.Source != src.ID {
+					return ErrForeignSource
+				}
+				if !h.gate.kinds[ev.Kind] {
+					return ErrUndeclaredKind
+				}
+				return ev.Validate()
+			})
+		}
 		h.gate.pollWake = make(chan struct{}, 1)
 		h.gate.commands, h.gate.readOnly = opts.Commands, src.ReadOnly
+		h.gate.resyncAdmission = opts.ResyncAdmission
 		if _, ok := conn.(Resyncer); ok && opts.Resyncs != nil {
 			h.gate.resyncs = opts.Resyncs
 			h.gate.wake = make(chan struct{}, 1)
 		}
 		r.conns = append(r.conns, h)
-		if queued, ok := conn.(QueuedPusher); ok && opts.Acceptance != nil {
+		if queued, ok := conn.(QueuedControlPusher); ok && opts.Acceptance != nil {
+			handler := queued.HandlerQueuedSink(opts.Acceptance, h.gate)
+			r.mux.Handle(HookPath(src.ID), handler)
+			r.mux.Handle(HookPath(src.ID)+"/", handler)
+		} else if queued, ok := conn.(QueuedPusher); ok && opts.Acceptance != nil {
 			handler := queued.HandlerQueued(opts.Acceptance)
 			r.mux.Handle(HookPath(src.ID), handler)
 			r.mux.Handle(HookPath(src.ID)+"/", handler)
@@ -319,7 +343,7 @@ func (r *Runtime) Run(ctx context.Context) error {
 	var wg sync.WaitGroup
 	for _, h := range r.conns {
 		hctx := telemetry.With(ctx, "source", h.src.ID, "connector", h.src.Type)
-		if poller, ok := h.conn.(Poller); ok {
+		if poller, ok := h.conn.(Poller); ok && (!r.opts.Windowed || !authoritative(h.conn)) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
@@ -335,7 +359,7 @@ func (r *Runtime) Run(ctx context.Context) error {
 		}
 		backfiller, ok := h.conn.(Backfiller)
 		switch {
-		case !ok:
+		case !ok || (r.opts.Windowed && authoritative(h.conn)):
 		case r.opts.Cursors == nil:
 			telemetry.Logger(hctx).WarnContext(hctx, "no cursor store: history is not backfilled")
 		default:
@@ -347,7 +371,7 @@ func (r *Runtime) Run(ctx context.Context) error {
 		}
 		resyncer, ok := h.conn.(Resyncer)
 		switch {
-		case !ok:
+		case !ok || r.opts.Windowed:
 		case r.opts.Resyncs == nil:
 			telemetry.Logger(hctx).WarnContext(hctx, "no re-sync store: a container that stops being public is not re-synced")
 		default:

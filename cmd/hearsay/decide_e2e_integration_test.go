@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/kpenfound/hearsay/internal/db/dbtest"
+	"github.com/kpenfound/hearsay/internal/inbox"
 	"github.com/kpenfound/hearsay/internal/service/api"
 	"github.com/kpenfound/hearsay/internal/service/api/apitest"
 )
@@ -80,8 +81,21 @@ func TestDecideEndToEnd(t *testing.T) {
 
 	const proj = "work:projects:payments"
 	ts := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC).Format(time.RFC3339)
-	r.must("projects", map[string]any{"kind": "project", "project": "payments", "name": "Payments rewrite", "description": "Move settlement off the legacy queue.", "author": "kyle", "created_at": ts, "updated_at": ts})
-	r.must("projects", map[string]any{"kind": "decision", "project": "payments", "decision": "relay-1", "outcome": "Relayed: the owner wants jitter on every retry.", "decider": "chief_of_staff", "created_at": ts, "updated_at": ts})
+	projectReceipt := r.must("projects", map[string]any{"kind": "project", "project": "payments", "name": "Payments rewrite", "description": "Move settlement off the legacy queue.", "author": "kyle", "created_at": ts, "updated_at": ts})
+	decisionReceipt := r.must("projects", map[string]any{"kind": "decision", "project": "payments", "decision": "relay-1", "outcome": "Relayed: the owner wants jitter on every retry.", "decider": "chief_of_staff", "created_at": ts, "updated_at": ts})
+
+	for _, receipt := range []inbox.Receipt{projectReceipt, decisionReceipt} {
+		if status := r.receipt("projects", receipt.ID); status.Status != inbox.Pending {
+			t.Fatalf("accepted receipt = %+v, want pending before admission", status)
+		}
+	}
+	drainer := r.ingestion(dir, database)
+	r.drain(drainer, decisionReceipt.ID)
+	for _, receipt := range []inbox.Receipt{projectReceipt, decisionReceipt} {
+		if status := r.receipt("projects", receipt.ID); status.Status != inbox.Committed {
+			t.Fatalf("replayed receipt = %+v, want committed", status)
+		}
+	}
 
 	var topicID string
 	waitUntil(t, "relay-1 being served", 3*time.Minute, r.stderr, func() string {

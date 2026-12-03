@@ -56,6 +56,11 @@ type Deps struct {
 	Control inbox.Backend
 	// RunIngestion drives explicitly admitted cutoff replay; nil admits no replay.
 	RunIngestion func(context.Context, *ingress.Drainer) error
+	// RunSources admits authoritative collection after captured ingestion has drained.
+	// Its callback must succeed before the coordinator admits downstream stages.
+	RunSources func(context.Context, func(context.Context, uint64) error) error
+	// ResyncAdmission fences source/container visibility changes before durable obligation.
+	ResyncAdmission func(context.Context, string, string, func(context.Context) error) error
 	// AdmissionGuard fences security-sensitive local acceptance.
 	AdmissionGuard ingress.AdmissionGuard
 	// ReplayGuard fences replay against security mutations through completion.
@@ -65,18 +70,18 @@ type Deps struct {
 	// Sources selects which configured connectors to host. Empty means all of
 	// them. A name that is not a configured source is a startup failure.
 	Sources []string
-	// Pool is the database. The caller owns it and closes it. It is
-	// what [Sink] and [Deps.Cursors] are built from when they are not supplied.
+	// Pool supplies admitted authoritative work and explicit synchronous
+	// commands. The caller owns it and closes it.
 	Pool *pgxpool.Pool
 	// Registry is the connector types this binary can ingest.
 	Registry *connector.Registry
 	// Sink is where events land. Nil is the L0 store over [Deps.Pool].
 	Sink connector.Sink
-	// Cursors is where backfill positions are kept. Nil is the backfill cursor
-	// store over [Deps.Pool].
+	// Cursors keeps backfill and live-poll positions. Nil uses LocalCursors
+	// over Control, or the Postgres store when no control boundary is supplied.
 	Cursors connector.CursorStore
-	// Resyncs is where ACL re-syncs are kept, and Exposure is what says which
-	// containers L0 serves as public. Nil is the store over [Deps.Pool].
+	// Resyncs keeps ACL obligations. Nil uses LocalResyncs over Control.
+	// Exposure reads public containers from Pool during admitted source work.
 	Resyncs  connector.ResyncStore
 	Exposure connector.ExposureReader
 	// Commands is what the chat commands a connector receives are applied
@@ -124,7 +129,7 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 		}
 	}
 
-	if deps.RunIngestion != nil && (deps.Control == nil || deps.Pool == nil) {
+	if (deps.RunIngestion != nil || deps.RunSources != nil) && (deps.Control == nil || deps.Pool == nil) {
 		return errors.New("admitted ingestion requires durable control and a Postgres pool")
 	}
 	sink, cursors, err := stores(deps)
@@ -150,16 +155,21 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 		commands = c
 	}
 	acceptance := ingress.Factory(deps.Control, deps.AdmissionGuard)
+	if deps.Control == nil {
+		acceptance = nil
+	}
 	runtime, err := connector.NewRuntime(ctx, connector.RuntimeOptions{
-		Sources:    sources,
-		Registry:   registry,
-		Sink:       sink,
-		Acceptance: acceptance,
-		Cursors:    cursors,
-		Resyncs:    resyncs,
-		Exposure:   exposure,
-		Commands:   commands,
-		Cadence:    deps.Cadence,
+		Sources:         sources,
+		Registry:        registry,
+		Sink:            sink,
+		Acceptance:      acceptance,
+		Windowed:        deps.Control != nil,
+		ResyncAdmission: deps.ResyncAdmission,
+		Cursors:         cursors,
+		Resyncs:         resyncs,
+		Exposure:        exposure,
+		Commands:        commands,
+		Cadence:         deps.Cadence,
 	})
 	if err != nil {
 		return errors.Join(err, listener.Close())
@@ -192,16 +202,28 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 
 	var wg sync.WaitGroup
 	wg.Add(2)
+	if deps.RunSources != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer stop()
+			writer := &ingress.PostgresWriter{Pool: deps.Pool}
+			fail("source work", deps.RunSources(ctx, func(ctx context.Context, fence uint64) error {
+				return runtime.RunSources(ctx, ingress.AdmittedFactory(deps.Control, deps.AdmissionGuard, writer, deps.ReplayGuard, fence))
+			}))
+		}()
+	}
 	if deps.RunIngestion != nil {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			defer stop()
 			writer := &ingress.PostgresWriter{Pool: deps.Pool, Replay: func(ctx context.Context, tx pgx.Tx, kind string, env ingress.Envelope) (inbox.Outcome, error) {
-				if kind != "ingest.conversation" {
-					return inbox.Outcome{}, errors.New("unsupported accepted source payload")
+				out, err := runtime.ReplayAccepted(ctx, l0.New(tx), env.Source, env.Caller, env.Payload)
+				if errors.Is(err, l0.ErrRewrite) {
+					return inbox.Outcome{Status: inbox.Terminal, Code: "rewrite"}, nil
 				}
-				return runtime.ReplayAccepted(ctx, l0.New(tx), env.Source, env.Caller, env.Payload)
+				return out, err
 			}}
 			fail("ingestion", deps.RunIngestion(ctx, &ingress.Drainer{Backend: deps.Control, Writer: writer, Guard: deps.ReplayGuard}))
 		}()
@@ -233,6 +255,12 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 
 func stores(deps Deps) (connector.Sink, connector.CursorStore, error) {
 	sink, cursors := deps.Sink, deps.Cursors
+	if sink == nil && deps.Control != nil && deps.Pool == nil {
+		sink = unavailableSink{}
+	}
+	if deps.Control != nil && cursors == nil {
+		cursors = connector.LocalCursors{Backend: deps.Control}
+	}
 	if (sink == nil || cursors == nil) && deps.Pool == nil {
 		return nil, nil, errors.New("the connectors service needs a database to write events to: pass --database-url or set HEARSAY_DATABASE_URL")
 	}
@@ -245,8 +273,17 @@ func stores(deps Deps) (connector.Sink, connector.CursorStore, error) {
 	return sink, cursors, nil
 }
 
+type unavailableSink struct{}
+
+func (unavailableSink) Emit(context.Context, connector.Event) error {
+	return errors.New("synchronous mutation requires a database")
+}
+
 func resyncStores(deps Deps) (connector.ResyncStore, connector.ExposureReader) {
 	resyncs, exposure := deps.Resyncs, deps.Exposure
+	if deps.Control != nil && resyncs == nil {
+		resyncs = connector.LocalResyncs{Backend: deps.Control}
+	}
 	if deps.Pool != nil {
 		if resyncs == nil {
 			resyncs = l0.NewResyncs(deps.Pool)

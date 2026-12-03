@@ -155,6 +155,19 @@ func (c *Connector) artifact(req Request) (string, error) {
 }
 
 func (c *Connector) event(ctx context.Context, reader connector.ArtifactReader, req Request) (connector.Event, error) {
+	ev, err := c.build(req)
+	if err != nil {
+		return connector.Event{}, err
+	}
+	if req.Kind == KindComment {
+		if ev.ACL, err = c.commentAccess(ctx, reader, req.Project, ev.Payload.Parent); err != nil {
+			return connector.Event{}, err
+		}
+	}
+	return push.Revise(ev, req.UpdatedAt.UTC())
+}
+
+func (c *Connector) build(req Request) (connector.Event, error) {
 	artifact, err := c.artifact(req)
 	if err != nil {
 		return connector.Event{}, err
@@ -245,9 +258,7 @@ func (c *Connector) event(ctx context.Context, reader connector.ArtifactReader, 
 		ev.Payload.Parent = TicketArtifact(req.Project, req.Ticket)
 		ev.Payload.Thread = ev.Payload.Parent
 		native = CommentNative{Project: req.Project, Ticket: req.Ticket, ID: req.ID}
-		if ev.ACL, err = c.commentAccess(ctx, reader, req.Project, ev.Payload.Parent); err != nil {
-			return connector.Event{}, err
-		}
+		ev.ACL = c.access[req.Project]
 	}
 	if ev.Payload.Native, err = json.Marshal(native); err != nil {
 		return connector.Event{}, fmt.Errorf("encoding the native object: %w", err)

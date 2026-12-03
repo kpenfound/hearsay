@@ -15,7 +15,12 @@ import (
 // agent the bearer token authenticates. Authentication precedes body parsing;
 // the entire request is validated before anything is emitted.
 func (c *Connector) Handler(sink connector.Sink) http.Handler {
-	return push.Handler(push.Options[Request]{
+	return push.Handler(c.options(sink))
+}
+
+func (c *Connector) options(sink connector.Sink) push.Options[Request] {
+	return push.Options[Request]{
+		Accepted: func() { c.last.Store(time.Now().UnixNano()) },
 		Messages: push.Messages{
 			Method:        "session events are POSTed",
 			Unauthorized:  "an agent's bearer token is required",
@@ -32,19 +37,8 @@ func (c *Connector) Handler(sink connector.Sink) http.Handler {
 			return poster, ok
 		},
 		Process: func(ctx context.Context, agent string, req Request) (push.Result, error) {
-			log := telemetry.Logger(ctx)
-			switch {
-			case req.Agent != "" && req.Agent != agent:
-				log.WarnContext(ctx, "agent session event refused: the body names another agent", "source", c.source, "agent", agent)
-				return push.Result{}, push.Refuse(push.ErrForbidden, fmt.Sprintf("the token is %q's, and an agent posts only its own events", agent))
-			case !c.mayActFor(req.OnBehalfOf):
-				log.WarnContext(ctx, "agent session event refused: on_behalf_of is not a configured human", "source", c.source, "agent", agent)
-				return push.Result{}, push.Refuse(push.ErrForbidden, fmt.Sprintf("on_behalf_of %q is not a configured human principal", req.OnBehalfOf))
-			case !c.allow.Allows(c.source, agent):
-				log.WarnContext(ctx, "agent session event refused: the agent is not in the source's containers", "source", c.source, "agent", agent)
-				return push.Result{}, push.Refuse(push.ErrForbidden, fmt.Sprintf("agent %q may not post to this source", agent))
-			}
-			ev, err := c.event(agent, req)
+
+			ev, err := c.check(agent, req)
 			if err == nil {
 				err = sink.Emit(ctx, ev)
 			}
@@ -60,5 +54,17 @@ func (c *Connector) Handler(sink connector.Sink) http.Handler {
 				log.DebugContext(ctx, "agent session event ingested", "source", c.source, "agent", agent, "event", result.Event.ID)
 			}
 		},
-	})
+	}
+}
+
+func (c *Connector) check(agent string, req Request) (connector.Event, error) {
+	switch {
+	case req.Agent != "" && req.Agent != agent:
+		return connector.Event{}, push.Refuse(push.ErrForbidden, fmt.Sprintf("the token is %q's, and an agent posts only its own events", agent))
+	case !c.mayActFor(req.OnBehalfOf):
+		return connector.Event{}, push.Refuse(push.ErrForbidden, fmt.Sprintf("on_behalf_of %q is not a configured human principal", req.OnBehalfOf))
+	case !c.allow.Allows(c.source, agent):
+		return connector.Event{}, push.Refuse(push.ErrForbidden, fmt.Sprintf("agent %q may not post to this source", agent))
+	}
+	return c.event(agent, req)
 }

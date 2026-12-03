@@ -23,14 +23,13 @@ var ErrNoResyncStore = errors.New("the runtime has no store to record a re-sync 
 // at a time with a cursor it keeps durably, so a re-sync interrupted by a
 // restart resumes. What says a container owes one is durable too, and comes
 // from two places: a [Pusher] told that a container went private records it
-// through [ResyncRequester], and at startup the runtime asks Public about every
-// container L0 still serves as public, which catches a change no delivery ever
-// reported to a running process.
+// through [ResyncRequester], and admitted source work asks Public about every
+// container L0 still serves as public, which catches a missed visibility change.
 type Resyncer interface {
 	Connector
 	// Public reports whether a container is readable by everyone at the source
-	// now. It is a network call, made at startup per container L0 serves as
-	// public, and never on the health path.
+	// now. It is a network call made during exposure discovery, and never on
+	// the health path.
 	Public(ctx context.Context, container string) (bool, error)
 	// Resync emits one bounded piece of a container's artifacts again, under
 	// the access list they have now, from the cursor the last call returned.
@@ -69,7 +68,7 @@ type Resync struct {
 // ResyncStore is where the runtime keeps re-syncs, one record per container of
 // a source. It lives outside the process for the reason [CursorStore] does:
 // what is owed, and how far a walk got, must survive a restart. The
-// implementation is [github.com/kpenfound/hearsay/internal/l0.Resyncs]; a test
+// implementation is [LocalResyncs] over the durable control boundary; a test
 // uses [MemoryResyncs].
 type ResyncStore interface {
 	// Owe records that a container owes a re-sync, from the beginning, and

@@ -51,11 +51,25 @@ and no drain error, including after restart. The Postgres receipt ledger commits
 with L0 and transactional job effects, so a crash after Postgres commit but
 before local completion recovers the original outcome without repeating its
 mutation. The local receipt never claims completion before that confirmation.
+Every shipped source accepts asynchronous work on this boundary. Source and
+backfill cursors and ACL-resync obligations live beside the inbox, including the
+separate Drive live cursor. Upstream-only history and stream collection may run
+between windows; stream acknowledgements and checkpoint advancement follow
+local durable acceptance. Tracker and Work defer authoritative inheritance and
+record/deletion lookup to receipt replay. Drive, Obsidian and Work collection,
+exposure discovery and database-dependent resync run only through the explicitly
+admitted source participant. That participant's emissions are durably accepted
+and synchronously replayed through the shared writer before its checkpoint or
+resync generation completes. A failed participant blocks downstream admission.
+Later incoming records remain queued for their captured window. Resync completion
+compares the requested generation, retaining concurrent requests across restart.
+Chat commands keep their synchronous recorder/applier and intentional database
+wake; their event is not also queued.
+
 Admission and replay guard hooks fence security-sensitive mutations through the
 local acceptance and replay commits. Receipt identities and outcomes retain no
 source text in the Postgres ledger; the durable local inbox owns unresolved
 payloads and configured resolved-outcome retention.
-
 
 Agent activity is a first-class source. An agent's tool calls and proposals enter L0 so that later assertions can trace back to what the agent retrieved and chose.
 

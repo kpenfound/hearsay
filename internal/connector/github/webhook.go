@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/kpenfound/hearsay/internal/connector"
+	"github.com/kpenfound/hearsay/internal/connector/push"
 	"github.com/kpenfound/hearsay/internal/telemetry"
 )
 
@@ -48,10 +49,15 @@ var errMalformed = errors.New("malformed delivery")
 // Handler implements [connector.Pusher]: GitHub's webhook deliveries, each
 // verified against the source's webhook secret before anything in it is read.
 func (c *Connector) Handler(sink connector.Sink) http.Handler {
+	return c.handler(sink, nil)
+}
+
+func (c *Connector) handler(sink connector.Sink, queue connector.Acceptance) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		log := telemetry.Logger(ctx)
-		if r.Method != http.MethodPost {
+		lookup := queue != nil && r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, connector.HookPath(c.source)+"/receipts/")
+		if r.Method != http.MethodPost && !lookup {
 			http.Error(w, "webhook deliveries are POSTed", http.StatusMethodNotAllowed)
 			return
 		}
@@ -67,8 +73,19 @@ func (c *Connector) Handler(sink connector.Sink) http.Handler {
 			return
 		}
 
+		if lookup {
+			id := strings.TrimPrefix(r.URL.Path, connector.HookPath(c.source)+"/receipts/")
+			push.Lookup(w, r, queue, "webhook", id)
+			return
+		}
+		var pending resyncDelivery
+		deliverySink := sink
+		if queue != nil {
+			deliverySink = &pending
+		}
+
 		event := r.Header.Get("X-GitHub-Event")
-		events, owed, err := c.deliver(ctx, sink, event, body)
+		events, owed, err := c.deliver(ctx, deliverySink, event, body)
 		switch {
 		case errors.Is(err, errMalformed):
 			log.WarnContext(ctx, "webhook delivery refused", "delivery", deliveryID, "event", event, "error", err)
@@ -83,6 +100,41 @@ func (c *Connector) Handler(sink connector.Sink) http.Handler {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
+		if queue != nil {
+			events = slices.DeleteFunc(events, func(ev connector.Event) bool {
+				return !slices.Contains(c.repos, ev.Payload.Container.NativeID)
+			})
+			if len(events) == 0 && !owed {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			if pending.Container != "" && sink != nil {
+				requester, ok := sink.(connector.ResyncRequester)
+				if !ok {
+					http.Error(w, "re-sync unavailable", http.StatusServiceUnavailable)
+					return
+				}
+				if err := requester.RequestResync(ctx, pending.Container); err != nil {
+					http.Error(w, "re-sync unavailable", http.StatusServiceUnavailable)
+					return
+				}
+				pending.Recorded = true
+			}
+			pending.Events = events
+			raw, err := json.Marshal(pending)
+			if err != nil {
+				http.Error(w, "encoding delivery", http.StatusBadRequest)
+				return
+			}
+			key := deliveryID
+			if key == "" {
+				sum := sha256.Sum256(raw)
+				key = hex.EncodeToString(sum[:])
+			}
+			push.Enqueue(w, r, queue, c.source, "webhook", key, raw)
+			return
+		}
+
 		for _, ev := range events {
 			if err := c.emit(ctx, sink, ev); err != nil {
 				log.ErrorContext(ctx, "webhook delivery failed", "delivery", deliveryID, "event", event, "native_id", ev.NativeID, "error", err)

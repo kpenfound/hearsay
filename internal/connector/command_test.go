@@ -10,8 +10,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/kpenfound/hearsay/internal/connector"
+	"github.com/kpenfound/hearsay/internal/connector/ingress"
+	"github.com/kpenfound/hearsay/internal/inbox"
 )
 
 type applier struct {
@@ -81,12 +84,19 @@ func TestTheRuntimeRecordsAndAppliesACommand(t *testing.T) {
 				sink = tt.sink()
 			}
 			apply := &applier{res: answered}
+			backend, err := inbox.Open(t.Context(), inbox.Options{Directory: t.TempDir(), Deployment: "test", ConfigDigest: "digest", MaxBytes: 1 << 20, MaxPending: 10, MaxPayload: 1 << 16, OutcomeRetention: time.Hour})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = backend.Close() }()
+
 			opts := connector.RuntimeOptions{
-				Sources:  []connector.SourceConfig{src},
-				Registry: registryOf(t, map[string]connector.Connector{src.ID: &pushOnly{fake: fake}}),
-				Sink:     sink,
-				Commands: apply,
-				Cadence:  quick(),
+				Sources:    []connector.SourceConfig{src},
+				Acceptance: ingress.Factory(backend, nil),
+				Registry:   registryOf(t, map[string]connector.Connector{src.ID: &pushOnly{fake: fake}}),
+				Sink:       sink,
+				Commands:   apply,
+				Cadence:    quick(),
 			}
 			if tt.noApply {
 				opts.Commands = nil
@@ -123,6 +133,11 @@ func TestTheRuntimeRecordsAndAppliesACommand(t *testing.T) {
 			}
 			if tt.status == http.StatusNoContent && w.Body.Len() != 0 {
 				t.Errorf("a read-only source answered %q", w.Body)
+			}
+
+			stats, err := backend.Stats(t.Context())
+			if err != nil || stats.Pending != 0 || stats.Sequence != 0 {
+				t.Fatalf("command also queued ingestion: %+v, %v", stats, err)
 			}
 
 			events := rec.Events()

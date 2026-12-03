@@ -296,3 +296,38 @@ func TestPrivateResyncRetry(t *testing.T) {
 		t.Fatalf("retry = %+v, %v, events %d", result, err, len(rec.Events()))
 	}
 }
+
+func TestDurableRuntimeBackfillRecovery(t *testing.T) {
+	fake := newFakeSlack(t, func(int, *websocket.Conn) {})
+	fake.history = func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"ok":true,"messages":[{"ts":"1758700000.000100","user":"U0KYLE","text":"root"}],"response_metadata":{"next_cursor":""}}`)
+	}
+	src := fake.resolved()
+	src.Containers = []string{public}
+	connectortest.BackfillRecovery(t, src, slack.Factory, 1)
+}
+
+func TestDurableRuntimeStreamRecovery(t *testing.T) {
+	fake := newFakeSlack(t, func(n int, ws *websocket.Conn) {
+		input := frames(t, "first")
+		if err := ws.WriteJSON(input[0]); err != nil {
+			return
+		}
+		if err := ws.WriteJSON(input[1]); err != nil {
+			return
+		}
+		var ack map[string]any
+		err := ws.ReadJSON(&ack)
+		if n == 1 {
+			if err == nil {
+				t.Error("Slack event acknowledged after acceptance response was lost")
+			}
+			return
+		}
+		if err != nil || ack["envelope_id"] != input[1]["envelope_id"] {
+			t.Errorf("durable Slack acknowledgement = %v, %v", ack, err)
+		}
+		_, _, _ = ws.ReadMessage()
+	})
+	connectortest.StreamRecovery(t, fake.resolved(), slack.Factory, 1)
+}

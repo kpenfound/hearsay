@@ -22,6 +22,11 @@ type QueuedPusher interface {
 	HandlerQueued(AcceptanceFactory) http.Handler
 }
 
+// QueuedControlPusher records durable source obligations before acknowledging a delivery.
+type QueuedControlPusher interface {
+	HandlerQueuedSink(AcceptanceFactory, Sink) http.Handler
+}
+
 // AcceptedReplayer applies one accepted source payload inside the replay transaction.
 type AcceptedReplayer interface {
 	ReplayAccepted(context.Context, Sink, string, []byte) (inbox.Outcome, error)

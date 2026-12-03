@@ -21,7 +21,9 @@ import (
 
 	"github.com/kpenfound/hearsay/internal/bundle"
 	"github.com/kpenfound/hearsay/internal/config"
+	"github.com/kpenfound/hearsay/internal/connector/push"
 	"github.com/kpenfound/hearsay/internal/db/dbtest"
+	"github.com/kpenfound/hearsay/internal/inbox"
 	"github.com/kpenfound/hearsay/internal/l1"
 	"github.com/kpenfound/hearsay/internal/l3"
 	"github.com/kpenfound/hearsay/internal/service/api"
@@ -138,12 +140,18 @@ func (r *e2eRun) do(req *http.Request) (int, string) {
 	return resp.StatusCode, string(raw)
 }
 
-func (r *e2eRun) must(source string, fields map[string]any) {
+func (r *e2eRun) must(source string, fields map[string]any) inbox.Receipt {
 	r.t.Helper()
-	if code, body := r.post(source, fields); code != http.StatusAccepted {
+	code, body := r.post(source, fields)
+	if code != http.StatusAccepted {
 		r.t.Fatalf("POST /hooks/%s %v = %d %s\n%s", source, fields, code, body, r.stderr.String())
 	}
+	var queued push.Queued
+	if err := json.Unmarshal([]byte(body), &queued); err != nil || queued.Status != "queued" || queued.Receipt.ID == "" {
+		r.t.Fatalf("POST /hooks/%s = %s, %v; want queued receipt", source, body, err)
+	}
 	r.t.Logf("POST /hooks/%-14s 202 %-9s %v", source, fields["kind"], recordID(fields))
+	return queued.Receipt
 }
 
 func recordID(fields map[string]any) string {
@@ -257,7 +265,8 @@ func TestWorkRecordsEndToEnd(t *testing.T) {
 
 	dir := writeStackConfig(t, e2eConfig(t, stubServer.URL))
 	tokens := map[string]string{"osmia": "e2e-osmia-token", "kyle": "e2e-kyle-token", "ann": "e2e-ann-token"}
-	t.Setenv("HEARSAY_DATABASE_URL", dbtest.Create(t, "e2e"))
+	database := dbtest.Create(t, "e2e")
+	t.Setenv("HEARSAY_DATABASE_URL", database)
 	t.Setenv("HEARSAY_OSMIA_TOKEN", tokens["osmia"])
 	t.Setenv("HEARSAY_E2E_KYLE_TOKEN", tokens["kyle"])
 	t.Setenv("HEARSAY_E2E_ANN_TOKEN", tokens["ann"])
@@ -266,6 +275,7 @@ func TestWorkRecordsEndToEnd(t *testing.T) {
 
 	r := newE2ERun(t, tokens)
 	stop, _, _ := r.startAll(dir, "/healthz")
+	drainer := r.ingestion(dir, database)
 
 	container := "not detected as a container"
 	for _, marker := range []string{"/.dockerenv", "/run/.containerenv"} {
@@ -293,13 +303,15 @@ func TestWorkRecordsEndToEnd(t *testing.T) {
 	r.must("projects-owner", map[string]any{"kind": "decision", "project": project, "workstream": stream, "decision": "ruling-1", "context": "Settlement calls fail transiently under load.", "outcome": "Cap retries at five attempts.", "rationale": "Five attempts cover the observed outage window.", "rejected_options": []string{"Unbounded retries"}, "decider": "owner", "spec_document": "seal-1", "question": "q-1", "author": "kyle", "created_at": ts(5), "updated_at": ts(5)})
 	r.must("projects", map[string]any{"kind": "decision", "project": project, "workstream": stream, "decision": "assume-1", "outcome": "Assume a retry cap of three until the owner rules.", "decider": "chief_of_staff", "created_at": ts(6), "updated_at": ts(6)})
 	r.must("projects", map[string]any{"kind": "decision", "project": project, "workstream": stream, "decision": "assume-2", "outcome": "Assume a retry cap of four, pending the sealed spec.", "decider": "chief_of_staff", "supersedes": "assume-1", "created_at": ts(7), "updated_at": ts(7)})
-	r.must("projects", map[string]any{"kind": "decision", "project": project, "workstream": stream, "decision": "relay-1", "outcome": "Relayed: the owner wants jitter on every retry.", "decider": "owner", "author": "kyle", "created_at": ts(8), "updated_at": ts(8)})
+	lastReceipt := r.must("projects", map[string]any{"kind": "decision", "project": project, "workstream": stream, "decision": "relay-1", "outcome": "Relayed: the owner wants jitter on every retry.", "decider": "owner", "author": "kyle", "created_at": ts(8), "updated_at": ts(8)})
 
-	code, body := r.post("projects-owner", map[string]any{"kind": "decision", "project": project, "workstream": stream, "decision": "assume-1", "outcome": "Again.", "decider": "owner", "author": "kyle", "created_at": ts(9), "updated_at": ts(9)})
-	if code != http.StatusConflict || !strings.Contains(body, "assume-1") {
-		t.Errorf("a decision id held on the work source, posted on the owner source = %d %s, want 409 saying where it is held", code, body)
+	r.drain(drainer, lastReceipt.ID)
+
+	conflict := r.must("projects-owner", map[string]any{"kind": "decision", "project": project, "workstream": stream, "decision": "assume-1", "outcome": "Again.", "decider": "owner", "author": "kyle", "created_at": ts(9), "updated_at": ts(9)})
+	r.drain(drainer, conflict.ID)
+	if status := r.receipt("projects-owner", conflict.ID); status.Status != inbox.Terminal || status.Code != "refused" {
+		t.Errorf("a decision id held on the work source, posted on the owner source = %+v, want terminal refusal", status)
 	}
-	t.Logf("POST /hooks/projects-owner decision assume-1 (already held on projects) -> %d %s", code, strings.TrimSpace(body))
 
 	want := map[string]entry{
 		"ruling-1": {"current", "", "ratified", "owner", "Cap retries at five attempts."},

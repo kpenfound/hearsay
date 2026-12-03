@@ -11,15 +11,18 @@ import (
 	"github.com/kpenfound/hearsay/internal/connector/push"
 )
 
-func (c *Connector) workReader(own connector.ArtifactReader) (connector.ArtifactReader, error) {
+func (c *Connector) workReader(ctx context.Context, own connector.ArtifactReader) (connector.ArtifactReader, error) {
 	if c.ownerOf == "" {
 		return own, nil
 	}
-	return c.peerReader(c.ownerOf)
+	return c.peerReader(ctx, c.ownerOf)
 }
 
-func (c *Connector) peerReader(source string) (connector.ArtifactReader, error) {
-	sink, ok := c.shared.sink(source)
+func (c *Connector) peerReader(ctx context.Context, source string) (connector.ArtifactReader, error) {
+	sink, ok := connector.SourceSink(ctx, source)
+	if !ok {
+		sink, ok = c.shared.sink(source)
+	}
 	if !ok {
 		return nil, fmt.Errorf("source %s is not running in this process", source)
 	}
@@ -30,7 +33,7 @@ func (c *Connector) peerReader(source string) (connector.ArtifactReader, error) 
 	return reader, nil
 }
 
-func (c *Connector) pairSources(own connector.ArtifactReader) ([]SourceReader, error) {
+func (c *Connector) pairSources(ctx context.Context, own connector.ArtifactReader) ([]SourceReader, error) {
 	ws := c.workSource()
 	out := make([]SourceReader, 0, 2)
 	for _, source := range append([]string{ws}, c.shared.ownersOf(ws)...) {
@@ -38,7 +41,7 @@ func (c *Connector) pairSources(own connector.ArtifactReader) ([]SourceReader, e
 			out = append(out, SourceReader{Source: source, Reader: own})
 			continue
 		}
-		reader, err := c.peerReader(source)
+		reader, err := c.peerReader(ctx, source)
 		if err != nil {
 			return nil, err
 		}
@@ -48,7 +51,7 @@ func (c *Connector) pairSources(own connector.ArtifactReader) ([]SourceReader, e
 }
 
 func (c *Connector) record(ctx context.Context, own connector.ArtifactReader, poster, artifact string, r Request) (connector.Event, error) {
-	works, err := c.workReader(own)
+	works, err := c.workReader(ctx, own)
 	if err != nil {
 		return connector.Event{}, err
 	}
@@ -67,7 +70,7 @@ func (c *Connector) record(ctx context.Context, own connector.ArtifactReader, po
 			return connector.Event{}, push.Refuse(push.ErrConflict, "workstream is not held")
 		}
 	}
-	sources, err := c.pairSources(own)
+	sources, err := c.pairSources(ctx, own)
 	if err != nil {
 		return connector.Event{}, err
 	}
