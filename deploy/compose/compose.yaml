@@ -2,9 +2,17 @@ name: hearsay
 
 x-service: &service
   image: ${HEARSAY_IMAGE:?set HEARSAY_IMAGE in .env to a published image, such as ghcr.io/kpenfound/hearsay:v0.10.0}
+  entrypoint: ["/bin/sh", "/usr/local/libexec/hearsay-client-start.sh"]
   env_file: [.env]
-  environment:
+  environment: &client-env
     HEARSAY_CONFIG: /etc/hearsay
+    HEARSAY_CONTROL_MODE: client
+    HEARSAY_CONTROL_URL: http://connectors:8084
+    HEARSAY_CONTROL_TOKEN_ENV: HEARSAY_CONTROL_TOKEN
+    HEARSAY_CONTROL_TOKEN: ${HEARSAY_CONTROL_TOKEN:?supply a private credential of at least 32 bytes}
+    HEARSAY_DEPLOYMENT: ${HEARSAY_DEPLOYMENT:?set a stable deployment identity}
+    HEARSAY_DATA_DIR: ""
+    HEARSAY_DATA_RETAINED: "false"
   volumes:
     - type: bind
       source: ./config
@@ -15,6 +23,10 @@ x-service: &service
       condition: service_healthy
     migrate:
       condition: service_completed_successfully
+  read_only: true
+  tmpfs:
+    - /tmp
+  stop_grace_period: 60s
   restart: unless-stopped
 
 x-healthcheck: &healthcheck
@@ -49,8 +61,36 @@ services:
         condition: service_healthy
     restart: "no"
 
+  inbox-init:
+    image: ${HEARSAY_IMAGE:?set HEARSAY_IMAGE in .env}
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-ec"]
+    command: ["mkdir -p /var/lib/hearsay/inbox && chown 65534:65534 /var/lib/hearsay/inbox && chmod 0700 /var/lib/hearsay/inbox"]
+    read_only: true
+    volumes:
+      - inbox:/var/lib/hearsay
+    restart: "no"
+
   connectors:
     <<: *service
+    container_name: hearsay-${HEARSAY_DEPLOYMENT:?set a stable deployment identity}-connectors
+    environment:
+      <<: *client-env
+      HEARSAY_CONTROL_MODE: owner
+      HEARSAY_CONTROL_LISTEN: 0.0.0.0:8084
+      HEARSAY_DATA_DIR: /var/lib/hearsay/inbox
+      HEARSAY_DATA_RETAINED: "true"
+    volumes:
+      - ./config:/etc/hearsay:ro
+      - inbox:/var/lib/hearsay
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      inbox-init:
+        condition: service_completed_successfully
+    entrypoint: ["/usr/local/bin/hearsay"]
     command: ["connectors"]
     ports:
       - "127.0.0.1:8081:8081"
@@ -60,6 +100,7 @@ services:
 
   distiller:
     <<: *service
+    container_name: hearsay-${HEARSAY_DEPLOYMENT:?set a stable deployment identity}-distiller
     command: ["distiller"]
     healthcheck:
       <<: *healthcheck
@@ -67,6 +108,7 @@ services:
 
   assert-worker:
     <<: *service
+    container_name: hearsay-${HEARSAY_DEPLOYMENT:?set a stable deployment identity}-assert-worker
     command: ["assert-worker"]
     healthcheck:
       <<: *healthcheck
@@ -74,6 +116,7 @@ services:
 
   api:
     <<: *service
+    container_name: hearsay-${HEARSAY_DEPLOYMENT:?set a stable deployment identity}-api
     command: ["api"]
     ports:
       - "127.0.0.1:8080:8080"
@@ -83,3 +126,5 @@ services:
 
 volumes:
   pgdata:
+  inbox:
+    name: hearsay-${HEARSAY_DEPLOYMENT:?set a stable deployment identity}-inbox

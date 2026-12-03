@@ -61,8 +61,7 @@ func (k Kind) Validate() error {
 	return nil
 }
 
-// Channel is the LISTEN/NOTIFY channel workers of this kind wake on. One
-// channel per kind, so a busy kind does not wake the workers of a quiet one.
+// Channel is this kind's transactional Postgres notification channel.
 func (k Kind) Channel() string { return channelPrefix + k.Name }
 
 // State is where a job is. A job is pending, then running, then done or
@@ -238,6 +237,8 @@ type Job struct {
 	// StartedAt is when the current run began, and is zero on a job that is
 	// not running or has been put back to pending.
 	StartedAt time.Time
+	// LeaseExpiresAt is the active attempt deadline, or zero without a live lease.
+	LeaseExpiresAt time.Time
 	// FinishedAt is zero until the job is done or failed.
 	FinishedAt time.Time
 	// LastError is why the most recent attempt did not succeed. It survives a

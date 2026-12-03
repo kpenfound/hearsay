@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/kpenfound/hearsay/internal/connector"
+	"github.com/kpenfound/hearsay/internal/control/controltest"
 	"github.com/kpenfound/hearsay/internal/db/dbtest"
 	"github.com/kpenfound/hearsay/internal/deletion"
 	"github.com/kpenfound/hearsay/internal/l0"
@@ -60,6 +61,9 @@ func TestAnOperatorDeletionTakesAPastedSecretOutOfEveryRead(t *testing.T) {
 	}
 	calls, err := api.NewCalls(pool, repoWithAPI, nil)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := calls.WithAuthorization(ctx, controltest.Open(t)); err != nil {
 		t.Fatal(err)
 	}
 	kyle := api.Caller{Principal: "kyle"}

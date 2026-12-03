@@ -40,15 +40,17 @@
 //
 // `watch` is how a consumer learns something changed without polling bundles:
 // a long poll with an opaque cursor over the L0 change feed, returning the
-// events on a scope once they are distilled, as handles with no content. It
-// keeps no state between calls, so it is an ordinary call over both interfaces
-// like the rest. A person may watch, and an agent of class orchestrator or
+// events on a scope from completed windows, as handles with no content.
+// Bounded local histories retain authorized scope/filter and cursor ranges;
+// misses use authoritative catch-up through the completed feed boundary.
+// A person may watch, and an agent of class orchestrator or
 // above. What it delivers is filtered by the access lists and the reach as
 // every read is, and what it withholds leaves no trace: the cursor passes it
 // and nothing in the response carries a position. Hearsay's own audit events,
 // and whatever is never distilled, never notify. A waiting watch holds no
-// database connection, and ends when its request is cancelled or the server
-// stops.
+// database connection or poll, and ends when its request is cancelled or the
+// server stops. Private generation and authorization subscriptions wake local
+// waiters across separate service processes.
 //
 // Beside the calls, the API is the Discord interaction adapter
 // ([Interactions]): for a Discord source that configures its application and is
@@ -73,6 +75,9 @@ import (
 
 	"github.com/kpenfound/hearsay/internal/config"
 	"github.com/kpenfound/hearsay/internal/connector/discord"
+	"github.com/kpenfound/hearsay/internal/db"
+	"github.com/kpenfound/hearsay/internal/httpserver"
+	"github.com/kpenfound/hearsay/internal/inbox"
 	"github.com/kpenfound/hearsay/internal/l1"
 	"github.com/kpenfound/hearsay/internal/llm"
 	"github.com/kpenfound/hearsay/internal/service"
@@ -90,10 +95,12 @@ const DefaultListen = ":8080"
 // a scope, an id or a query: kilobytes, not megabytes.
 const MaxRequest = 1 << 20
 
-const shutdownGrace = 5 * time.Second
-
 // Deps are the dependencies the process builds and hands to Run.
 type Deps struct {
+	// Readiness receives local stage and dependency reports. Nil creates one for this run.
+	Readiness *service.Readiness
+	// Control is the authenticated private durable boundary; only connectors opens storage.
+	Control inbox.Backend
 	// Pool is the database. The caller owns it and closes it.
 	Pool *pgxpool.Pool
 	// LLM is the model tier registry; the API uses the `embed` tier alone, for
@@ -118,9 +125,24 @@ type Deps struct {
 // Run serves the API until ctx is cancelled, and returns nil when it stops that
 // way.
 func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
+	if deps.Control == nil {
+		backend, _, err := service.OpenControl(ctx, cfg, false)
+		if err != nil {
+			return err
+		}
+		deps.Control = backend
+	}
+
 	if deps.Pool == nil {
 		return errors.New("the API needs a database: pass --database-url or set HEARSAY_DATABASE_URL")
 	}
+	local, stopReadiness, err := service.InitializeReadiness(ctx, deps.Pool, deps.Control, cfg.Control, deps.Readiness)
+	if err != nil {
+		return err
+	}
+	defer stopReadiness()
+	ctx = service.WithReadiness(db.WithWake(ctx, db.Demand), local)
+
 	log := telemetry.Logger(ctx)
 	embedder, err := embedTier(deps.LLM)
 	if err != nil {
@@ -130,6 +152,17 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 	if err != nil {
 		return err
 	}
+	if err := calls.WithAuthorization(ctx, deps.Control); err != nil {
+		return err
+	}
+	if err := calls.EnableReadProjections(ctx); err != nil {
+		return err
+	}
+	if err := calls.EnableWatchProjections(ctx); err != nil {
+		return err
+	}
+	ctx, stopReads := context.WithCancel(ctx)
+	defer stopReads()
 	listener := deps.Listener
 	if listener == nil {
 		addr := deps.Listen
@@ -144,12 +177,13 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 			return fmt.Errorf("listening on %s: %w", addr, err)
 		}
 	}
-	handler := Handler(calls, deps.Pool)
+	handler := Handler(calls, deps.Pool, local)
 	var interactions *Interactions
 	if len(deps.Discord) > 0 {
 		if interactions, err = NewInteractions(deps.Pool, cfg.Repo, deps.Discord...); err != nil {
 			return err
 		}
+		interactions.invalidateContent = calls.invalidateContent
 		mux := http.NewServeMux()
 		mux.Handle("/", handler)
 		mux.Handle("POST "+DiscordPath("{source}"), interactions)
@@ -167,6 +201,22 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 		"embedding", embedder != nil)
 
 	var wg sync.WaitGroup
+	releases, stopReleases := context.WithCancel(context.WithoutCancel(ctx))
+	released := make(chan struct{})
+	go func() {
+		defer close(released)
+		calls.security.Releases.Run(releases, *calls.security)
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		calls.runReadProjectionService(ctx, local)
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		runProjectionService(ctx, "watch", calls.RunWatchProjections, calls.EnableWatchProjections, calls.watches.clear, local.WatchProjectionResult)
+	}()
 	if deps.Tailnet != nil {
 		wg.Add(1)
 		go func() {
@@ -181,28 +231,14 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 			interactions.Register(ctx)
 		}()
 	}
-	done := make(chan error, 1)
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		err := server.Serve(listener)
-		if errors.Is(err, http.ErrServerClosed) {
-			err = nil
-		}
-		done <- err
-	}()
-	select {
-	case err = <-done:
-	case <-ctx.Done():
-		grace, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownGrace)
-		err = server.Shutdown(grace)
-		cancel()
-		err = errors.Join(err, <-done)
-	}
+	err = httpserver.Serve(ctx, server, listener)
 	if interactions != nil {
 		interactions.Stop()
 	}
+	stopReads()
 	wg.Wait()
+	stopReleases()
+	<-released
 	log.InfoContext(ctx, "api stopped")
 	return err
 }
@@ -225,9 +261,9 @@ func embedTier(registry llm.Registry) (l1.Embedder, error) {
 }
 
 // Handler is the API's HTTP surface: the calls over HTTP and over MCP, and the
-// two endpoints every service has. A nil pool serves readiness without the
-// database check.
-func Handler(calls *Calls, pool *pgxpool.Pool) http.Handler {
+// two endpoints every service has. Readiness uses supplied local status.
+// A caller without status is responsible for initialization before serving.
+func Handler(calls *Calls, pool *pgxpool.Pool, local ...*service.Readiness) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/{call}", func(w http.ResponseWriter, r *http.Request) {
 		caller, authErr := calls.auth.authenticate(r.Header)
@@ -240,13 +276,17 @@ func Handler(calls *Calls, pool *pgxpool.Pool) http.Handler {
 			writeError(w, fail(http.StatusRequestEntityTooLarge, "the request body is over %d bytes", MaxRequest))
 			return
 		}
-		body, err := calls.Call(r.Context(), caller, r.PathValue("call"), args)
-		if err != nil {
+		err = calls.Deliver(r.Context(), caller, r.PathValue("call"), args, func(body []byte) error {
+			w.Header().Set("Content-Type", "application/json")
+			if _, err := w.Write(body); err != nil {
+				return err
+			}
+			return flushResponse(w)
+		})
+		if err != nil && !errors.Is(err, errDelivery) {
 			writeError(w, asError(err))
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(body)
 	})
 	mux.HandleFunc("GET /v1/", func(w http.ResponseWriter, r *http.Request) {
 		if strings.Trim(r.URL.Path, "/") != "v1" {
@@ -260,7 +300,27 @@ func Handler(calls *Calls, pool *pgxpool.Pool) http.Handler {
 		_, _ = w.Write(body)
 	})
 	mux.Handle("/mcp", MCP(calls))
-	service.RegisterProbes(mux, pool)
+	mux.HandleFunc("GET /v1/read-status", func(w http.ResponseWriter, r *http.Request) {
+		if _, err := calls.auth.authenticate(r.Header); err != nil {
+			writeError(w, err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(calls.ReadProjectionStatus())
+	})
+	mux.HandleFunc("GET /v1/watch-status", func(w http.ResponseWriter, r *http.Request) {
+		if _, err := calls.auth.authenticate(r.Header); err != nil {
+			writeError(w, err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(calls.WatchProjectionStatus())
+	})
+	if len(local) > 0 {
+		service.RegisterLocalProbes(mux, pool, local[0])
+	} else {
+		service.RegisterProbes(mux, pool)
+	}
 	return mux
 }
 

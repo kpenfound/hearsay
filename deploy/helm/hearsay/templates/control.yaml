@@ -1,0 +1,41 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "hearsay.fullname" . }}-control
+  labels:
+    {{- include "hearsay.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "hearsay.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: connectors
+  ports:
+    - name: control
+      port: 8084
+      targetPort: control
+      protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "hearsay.fullname" . }}-control
+  labels:
+    {{- include "hearsay.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "hearsay.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: connectors
+  policyTypes: [Ingress]
+  ingress:
+    - ports:
+        - port: 8081
+          protocol: TCP
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "hearsay.selectorLabels" . | nindent 14 }}
+      ports:
+        - port: 8084
+          protocol: TCP

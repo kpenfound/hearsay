@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -19,9 +20,12 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/kpenfound/hearsay/internal/bundle"
+	"github.com/kpenfound/hearsay/internal/connector/conversation"
+	"github.com/kpenfound/hearsay/internal/connector/push"
 	"github.com/kpenfound/hearsay/internal/db/dbtest"
 	"github.com/kpenfound/hearsay/internal/l1"
 	"github.com/kpenfound/hearsay/internal/service/api"
+	"github.com/kpenfound/hearsay/internal/window"
 )
 
 const (
@@ -213,6 +217,19 @@ authority:
 }
 
 func TestConversationMemoryEndToEnd(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		separate bool
+	}{
+		{name: "one development process"},
+		{name: "separate services", separate: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) { runConversationMemory(t, tc.separate) })
+	}
+}
+
+func runConversationMemory(t *testing.T, separate bool) {
+	t.Helper()
 	stub := &conversationStub{}
 	stubServer := httptest.NewServer(stub)
 	t.Cleanup(stubServer.Close)
@@ -236,8 +253,21 @@ func TestConversationMemoryEndToEnd(t *testing.T) {
 	t.Logf("EVIDENCE: hearsay config validate accepts the documented conversation source:\n%s", validated.String())
 
 	r := newE2ERun(t, tokens)
-	stop, distillerAddr, assertAddr := r.startAll(dir, "/healthz", "/readyz")
-	t.Logf("EVIDENCE: `hearsay all` (connectors %s, API %s, distiller %s, assertion worker %s), run in-process by cmd/hearsay's run() against Postgres, scratch database; model provider and Jev replaced by a local stub at %s", r.hooks, r.apiAddr, distillerAddr, assertAddr, stubServer.URL)
+	clock := &admittedStackClock{now: time.Now(), admit: make(chan struct{})}
+	var stop func()
+	if separate {
+		services := newServiceStack(t, r, dir, database, clock)
+		services.start(fourServices...)
+		for _, name := range fourServices {
+			services.ready(name, "/readyz")
+		}
+		stop = func() { services.stop("api", "assert-worker", "distiller", "connectors") }
+		t.Logf("EVIDENCE: four separate processes over the private boundary and one retained inbox (%v), scratch database; model provider and Jev replaced by a local stub at %s", services.addrs, stubServer.URL)
+	} else {
+		var distillerAddr, assertAddr string
+		stop, distillerAddr, assertAddr = r.startAllWithClock(dir, clock, "/healthz", "/readyz")
+		t.Logf("EVIDENCE: `hearsay all` (connectors %s, API %s, distiller %s, assertion worker %s), run in-process by cmd/hearsay's run() against Postgres, scratch database; model provider and Jev replaced by a local stub at %s", r.hooks, r.apiAddr, distillerAddr, assertAddr, stubServer.URL)
+	}
 
 	as := func(who, agent, call string, args any) (int, []byte) {
 		t.Helper()
@@ -277,6 +307,7 @@ func TestConversationMemoryEndToEnd(t *testing.T) {
 	type stored struct {
 		EventID string `json:"event_id"`
 		Status  string `json:"status"`
+		Code    string `json:"code"`
 	}
 	conversationBase := time.Date(2026, 11, 20, 9, 0, 0, 0, time.UTC)
 	message := func(exchange, role, text string, minutes int, interrupted bool) map[string]any {
@@ -287,9 +318,52 @@ func TestConversationMemoryEndToEnd(t *testing.T) {
 		}
 		return m
 	}
+	drainer := r.ingestion(dir, database)
+	backend := drainer.Backend
+	defer r.recordFailureState(backend, dir, database, clock)
+	var completed uint64
+	nextWindow := func() func() string {
+		target := completed + 1
+		return func() string {
+			status, err := window.ReadStatus(t.Context(), backend, clock.Now())
+			if err != nil {
+				t.Fatalf("reading private window status: %v", err)
+			}
+			if status.State == "complete" && status.Generation >= target {
+				completed = status.Generation
+				return ""
+			}
+			clock.advance()
+			return fmt.Sprintf("window generation %d: state=%s stage=%s failure=%s", target, status.State, status.Window.Stage, status.Failure)
+		}
+	}
 	hook := func(body map[string]any) (int, string) {
 		t.Helper()
-		return postTo("kern", tokens["kern"], body)
+		code, raw := postTo("kern", tokens["kern"], body)
+		if code != http.StatusAccepted {
+			return code, raw
+		}
+		var queued conversation.Accepted
+		if err := json.Unmarshal([]byte(raw), &queued); err != nil || queued.Status != conversation.Queued || queued.Receipt == nil {
+			t.Fatalf("POST = %s, %v; want queued receipt", raw, err)
+		}
+		cutoff, err := backend.CaptureCutoff(t.Context(), queued.Receipt.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result, err := drainer.DrainThrough(t.Context(), cutoff, 0); err != nil || !result.Complete() {
+			t.Fatalf("explicit ingestion drain = %+v, %v", result, err)
+		}
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+r.hooks+"/hooks/kern/receipts/"+queued.Receipt.ID, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+tokens["kern"])
+		lookupCode, out := r.do(req)
+		if lookupCode != http.StatusOK {
+			t.Fatalf("receipt lookup = %d %s", lookupCode, out)
+		}
+		return code, out
 	}
 	eventCount := func(source string) int {
 		t.Helper()
@@ -361,20 +435,59 @@ func TestConversationMemoryEndToEnd(t *testing.T) {
 	watch := func(who, agent, after string) <-chan watched {
 		ch := make(chan watched, 1)
 		go func() {
+			deadline := time.Now().Add(api.DefaultWatchWait)
+			ctx := t.Context()
+			retryCtx, cancel := context.WithDeadline(ctx, deadline)
+			defer cancel()
 			args := map[string]any{"scope": memoryScope}
 			if after != "" {
 				args["after"] = after
 			}
-			code, raw := r.callAs(who, agent, false, "watch", args)
-			w := watched{code: code, raw: raw}
-			_ = json.Unmarshal(raw, &w.out)
-			ch <- w
+			for {
+				resp, err := http.DefaultClient.Do(r.requestAs(ctx, who, agent, false, "watch", args))
+				if err != nil {
+					ch <- watched{raw: []byte(err.Error())}
+					return
+				}
+				raw, err := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if err != nil {
+					ch <- watched{raw: []byte(err.Error())}
+					return
+				}
+				w := watched{code: resp.StatusCode, raw: raw}
+				if err := json.Unmarshal(raw, &w.out); err != nil && w.code == http.StatusOK {
+					ch <- watched{raw: raw}
+					return
+				}
+				if !temporaryAuthorizationDenial(w.code, raw) || after == "" {
+					ch <- w
+					return
+				}
+				ctx = retryCtx
+				timer := time.NewTimer(e2ePollEvery)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					ch <- w
+					return
+				case <-timer.C:
+				}
+			}
 		}()
 		return ch
 	}
 
-	ownerWatch, annWatch := watch("kyle", "", ""), watch("ann", "", "")
-	time.Sleep(time.Second)
+	initial := map[string]<-chan watched{"kyle": watch("kyle", "", ""), "ann": watch("ann", "", "")}
+	cursors := map[string]string{}
+	for who, ch := range initial {
+		w := <-ch
+		if w.code != http.StatusOK || len(w.out.Notifications) != 0 || w.out.Cursor == "" {
+			t.Fatalf("%s's initial watch = %d %s, want an empty result and a cursor", who, w.code, w.raw)
+		}
+		cursors[who] = w.out.Cursor
+	}
+	ownerWatch, annWatch := watch("kyle", "", cursors["kyle"]), watch("ann", "", cursors["ann"])
 	code, body := postTo("tracker", tokens["tracker"], map[string]any{
 		"kind": "ticket", "project": "ENG", "id": "ENG-1", "title": sharedTopic,
 		"body":   "Proposal: each service should own its own cache lines. Nobody has agreed to this yet.",
@@ -383,9 +496,31 @@ func TestConversationMemoryEndToEnd(t *testing.T) {
 	if code != http.StatusAccepted {
 		t.Fatalf("POST /hooks/tracker = %d %s", code, body)
 	}
+	var ticketReceipt push.Queued
+	if err := json.Unmarshal([]byte(body), &ticketReceipt); err != nil || ticketReceipt.Status != "queued" || ticketReceipt.Receipt.ID == "" {
+		t.Fatalf("POST /hooks/tracker = %s, %v; want queued receipt", body, err)
+	}
+	ticketCutoff, err := backend.CaptureCutoff(t.Context(), ticketReceipt.Receipt.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result, err := drainer.DrainThrough(t.Context(), ticketCutoff, 0); err != nil || !result.Complete() {
+		t.Fatalf("explicit tracker ingestion drain = %+v, %v", result, err)
+	}
 	var topicID, ticketDoc, ticketPosition string
+	ticketWindow := nextWindow()
 	eventually("the ticket's stance opens the shared topic", 3*time.Minute, func() string {
-		b, _ := bundleOf("ann", "")
+		if why := ticketWindow(); why != "" {
+			return why
+		}
+		code, raw := as("ann", "", "get_bundle", map[string]string{"scope": memoryScope})
+		if temporaryAuthorizationDenial(code, raw) {
+			return string(raw)
+		}
+		var b bundle.Bundle
+		if code != http.StatusOK || json.Unmarshal(raw, &b) != nil {
+			t.Fatalf("ann's bundle = %d %s", code, raw)
+		}
 		for _, s := range b.Stances {
 			if s.Topic == sharedTopic && len(s.Evidence) == 1 {
 				topicID, ticketDoc, ticketPosition = s.TopicID, s.Evidence[0], s.Current
@@ -431,8 +566,8 @@ func TestConversationMemoryEndToEnd(t *testing.T) {
 	for _, m := range script {
 		code, raw := hook(message(m.exchange, m.role, m.text, m.minute, m.interrupted))
 		var got stored
-		if code != http.StatusAccepted || json.Unmarshal([]byte(raw), &got) != nil || got.EventID == "" || got.Status != "stored" {
-			t.Fatalf("POST /hooks/kern %s:%s = %d %s, want 202 stored with an event id", m.exchange, m.role, code, raw)
+		if code != http.StatusAccepted || json.Unmarshal([]byte(raw), &got) != nil || got.EventID == "" || got.Status != "committed" || got.Code != "stored" {
+			t.Fatalf("POST /hooks/kern %s:%s = %d %s, want 202 queued and a committed stored receipt", m.exchange, m.role, code, raw)
 		}
 		ids[m.exchange+":"+m.role] = got.EventID
 		all = append(all, got.EventID)
@@ -464,7 +599,11 @@ func TestConversationMemoryEndToEnd(t *testing.T) {
 		}
 	}
 	var settled api.Covered
+	conversationWindow := nextWindow()
 	eventually("every message leaves pending", 3*time.Minute, func() string {
+		if why := conversationWindow(); why != "" {
+			return why
+		}
 		settled, _ = coverage("kyle", "kern", all)
 		for _, res := range settled.Results {
 			if res.State == "pending" {
@@ -512,7 +651,7 @@ func TestConversationMemoryEndToEnd(t *testing.T) {
 
 	before = eventCount("kern")
 	if code, raw := hook(message("x1", "owner", "Please look at flights for the Lisbon trip in March.", 5, false)); code != http.StatusAccepted || !strings.Contains(raw, ids["x1:owner"]) || !strings.Contains(raw, `"unchanged"`) {
-		t.Errorf("an identical re-post = %d %s, want 202 unchanged naming %s", code, raw, ids["x1:owner"])
+		t.Errorf("an identical re-post = %d %s, want a committed unchanged receipt naming %s", code, raw, ids["x1:owner"])
 	}
 	if after := eventCount("kern"); after != before {
 		t.Errorf("an identical re-post wrote %d events", after-before)
@@ -706,6 +845,7 @@ func TestConversationMemoryEndToEnd(t *testing.T) {
 	}
 	t.Logf("EVIDENCE: ann, and scout acting for ann, saw the ticket %s on the shared topic %s and nothing of the conversation through search, get_l0, get_l1, get_bundle, traverse, stance_history, coverage and watch", ticketDoc, topicID)
 
+	deletionDeadline := time.Now().Add(3 * time.Minute)
 	request := map[string]any{"event_ids": exchange2, "idempotency_id": "forget-x2"}
 	var deleted api.Deleted
 	raw = mustAs("kyle", "kern", "delete", request, &deleted)
@@ -719,6 +859,7 @@ func TestConversationMemoryEndToEnd(t *testing.T) {
 		!slices.Equal(sortedCopy(replayed.Deleted), sortedCopy(deleted.Deleted)) {
 		t.Errorf("the same delete over MCP = %d %s, want the original answer %s", code, again, raw)
 	}
+	eventually("verified deletion reconciliation", time.Until(deletionDeadline), nextWindow())
 	afterDelete, rawCovered := coverage("kyle", "kern", all)
 	r.keep("coverage-after-delete", rawCovered)
 	for _, res := range afterDelete.Results {
@@ -731,7 +872,7 @@ func TestConversationMemoryEndToEnd(t *testing.T) {
 			t.Errorf("get_l0 of the deleted %s = %d %s, want 404", id, code, raw)
 		}
 	}
-	eventually("the deleted words leave every read", 3*time.Minute, func() string {
+	eventually("the deleted words leave every read", time.Until(deletionDeadline), func() string {
 		if code, raw := as("kyle", "kern", "get_l1", map[string]string{"id": cacheDoc}); code != http.StatusNotFound {
 			return fmt.Sprintf("get_l1(%s) = %d %s", cacheDoc, code, raw)
 		}
@@ -779,8 +920,8 @@ func TestConversationMemoryEndToEnd(t *testing.T) {
 		{"the answer", message("x2", "assistant", script[5].text, 10, false)},
 	} {
 		code, raw := hook(c.body)
-		if code != http.StatusGone || !strings.Contains(raw, `"deleted"`) {
-			t.Errorf("re-posting the deleted message %s = %d %s, want 410 deleted", c.name, code, raw)
+		if code != http.StatusAccepted || !strings.Contains(raw, `"terminal"`) || !strings.Contains(raw, `"deleted"`) {
+			t.Errorf("re-posting the deleted message %s = %d %s, want 202 queued and a terminal deleted receipt", c.name, code, raw)
 		}
 	}
 	if after := eventCount("kern"); after != before {
@@ -797,7 +938,7 @@ func TestConversationMemoryEndToEnd(t *testing.T) {
 			t.Errorf("get_l0 of %s after the re-posts = %d %s, want 404", id, code, raw)
 		}
 	}
-	t.Logf("EVIDENCE: re-posts of the deleted exchange answered 410 deleted and wrote no event (%d events in the source)", before)
+	t.Logf("EVIDENCE: re-posts of the deleted exchange resolved as terminal deleted and wrote no event (%d events in the source)", before)
 
 	t.Logf("EVIDENCE: the stub answered %v; no real model or Jev is reachable from this test", stub.counts())
 	for _, name := range []string{"conversation_topics", "l1_conversation_segment", "l1_issue", "l2_assertions", "judgment"} {
@@ -807,7 +948,7 @@ func TestConversationMemoryEndToEnd(t *testing.T) {
 	}
 	stop()
 	if t.Failed() {
-		t.Logf("hearsay all log:\n%s", r.stderr.String())
+		t.Logf("service log:\n%s", r.stderr.String())
 	}
 }
 
@@ -815,4 +956,11 @@ func sortedCopy(in []string) []string {
 	out := slices.Clone(in)
 	slices.Sort(out)
 	return out
+}
+
+func temporaryAuthorizationDenial(code int, raw []byte) bool {
+	var body struct {
+		Error string `json:"error"`
+	}
+	return code == http.StatusServiceUnavailable && json.Unmarshal(raw, &body) == nil && body.Error == "current authorization is unavailable"
 }

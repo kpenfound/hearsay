@@ -40,7 +40,36 @@ currently runs on full text alone.
 
 Every source connector writes L0 only. An event is `{id, source, native_id, kind, time, payload (JSONB), acl}`. Sources include Slack threads and messages, GitHub issues, PRs, reviews and commits, meeting transcripts from Drive, wiki pages, tracker tickets, factory and agent work updates (projects, workstreams and their updates), agent session events (start, end, tool calls, assertions), and a person's conversation with their agent. Source gestures are also L0 events; CLI gestures go directly through the shared L2 gesture ledger with a generated event id as the idempotency key. The narrow source-reply exception belongs to runtime components, not connectors.
 
-A person's conversation with their agent (Kern) is the `conversation` source, a push connector: an agent the source allows posts one message per `POST /hooks/<source id>` with its own API bearer token, and the source's settings name exactly one owner, a configured human, and those agents. Each message is one event and its own artifact (`<conversation>/<exchange>:<role>`), so the owner's words (authored by the owner) and the agent's answer (authored by the agent) of an exchange never share text, and the conversation id is the event's `thread`. Every event's access list names the owner alone: no other person, and no agent acting for another person, reads a message or anything derived from it, whether a document, a stance, a position, an edge, a bundle or a stance history, even on a topic that also holds evidence they may read; the posting agent reads it only as an agent acting for the owner. A message posted again with the content the artifact's current revision holds writes nothing and answers the same event id; changed text (voice rewriting a rendering) is a new revision that becomes current, never a conflict; the owner's words may be posted alone, marked interrupted, and the mark is kept on the event and shown in the document that quotes it. A post from an agent the source does not allow, one naming another owner, an unknown field or a malformed body is refused with a 4xx status and writes nothing, and a post of a message the owner has deleted writes nothing and is answered `410` `deleted` ([The `delete` call](#the-delete-call)). The messages are distilled per conversation, as a transcript is ([L1](#l1-distilled-documents)), and which of them a distillation has covered is what [`coverage`](#the-coverage-call) answers. The request and the stored event are in [the connector contract](connector-contract.md#conversation-kern), the settings in [configuration](config.md#conversation-source).
+A person's conversation with their agent (Kern) is the `conversation` source, a push connector: an agent the source allows posts one message per `POST /hooks/<source id>` with its own API bearer token, and the source's settings name exactly one owner, a configured human, and those agents. Each message is one event and its own artifact (`<conversation>/<exchange>:<role>`), so the owner's words (authored by the owner) and the agent's answer (authored by the agent) of an exchange never share text, and the conversation id is the event's `thread`. Every event's access list names the owner alone: no other person, and no agent acting for another person, reads a message or anything derived from it, whether a document, a stance, a position, an edge, a bundle or a stance history, even on a topic that also holds evidence they may read; the posting agent reads it only as an agent acting for the owner. A valid post durably queues locally and answers `202` with a caller-scoped receipt, without a Postgres operation. Authenticated receipt lookup is local too. At replay, a message with the content the artifact's current revision holds writes nothing and records the same event id; changed text (voice rewriting a rendering) is a new revision that becomes current, never a conflict; the owner's words may be posted alone, marked interrupted, and the mark is kept on the event and shown in the document that quotes it. A post from an agent the source does not allow, one naming another owner, an unknown field or a malformed body is refused with a 4xx status and writes nothing, and replay of a message the owner has deleted writes nothing and resolves its receipt as `terminal` `deleted` ([The `delete` call](#the-delete-call)). The messages are distilled per conversation, as a transcript is ([L1](#l1-distilled-documents)), and which of them a distillation has covered is what [`coverage`](#the-coverage-call) answers. The request and the stored event are in [the connector contract](connector-contract.md#conversation-kern), the settings in [configuration](config.md#conversation-source).
+
+Durable ingestion uses one captured inbox cutoff per admitted batch. The shared
+`ingress.Drainer` replays ingestion records in sequence order through that cutoff
+and leaves later arrivals untouched. It stops on unknown or transient failures;
+only confirmed Postgres commits and deterministic refusals allowed by existing
+rules resolve records. Downstream admission requires a verified complete result
+and no drain error, including after restart. The Postgres receipt ledger commits
+with L0 and transactional job effects, so a crash after Postgres commit but
+before local completion recovers the original outcome without repeating its
+mutation. The local receipt never claims completion before that confirmation.
+Every shipped source accepts asynchronous work on this boundary. Source and
+backfill cursors and ACL-resync obligations live beside the inbox, including the
+separate Drive live cursor. Upstream-only history and stream collection may run
+between windows; stream acknowledgements and checkpoint advancement follow
+local durable acceptance. Tracker and Work defer authoritative inheritance and
+record/deletion lookup to receipt replay. Drive, Obsidian and Work collection,
+exposure discovery and database-dependent resync run only through the explicitly
+admitted source participant. That participant's emissions are durably accepted
+and synchronously replayed through the shared writer before its checkpoint or
+resync generation completes. A failed participant blocks downstream admission.
+Later incoming records remain queued for their captured window. Resync completion
+compares the requested generation, retaining concurrent requests across restart.
+Chat commands keep their synchronous recorder/applier and intentional database
+wake; their event is not also queued.
+
+Admission and replay guard hooks fence security-sensitive mutations through the
+local acceptance and replay commits. Receipt identities and outcomes retain no
+source text in the Postgres ledger; the durable local inbox owns unresolved
+payloads and configured resolved-outcome retention.
 
 Agent activity is a first-class source. An agent's tool calls and proposals enter L0 so that later assertions can trace back to what the agent retrieved and chose.
 
@@ -87,7 +116,7 @@ Design points:
 - A markdown document is partitioned at headings, including nested headings. The material before the first heading (or the whole page without headings) is an intro section. Each section is independently distilled as `wiki_section`; unchanged sections may retain provenance to an earlier L0 revision that contains the same text. A changed source ACL refreshes every current section.
 - Chat conversations also emit bursts (single-author runs that pass rarity and length gates) so tangent facts survive summarization.
 - A secrets and PII scrub runs before `text` is written.
-- The distiller is stateless and idempotent. Any L1 doc can be regenerated from its `l0_refs`. Distillation is debounced per document across all sources: `HEARSAY_DISTILL_QUIET` (default `30s`, `0` disables) waits for a quiet period, capped by `HEARSAY_DISTILL_MAX_DELAY` (default `5m`) from the first enqueue. A due job stays due; the worker claims it at a following poll.
+- The distiller is stateless and idempotent. Any L1 doc can be regenerated from its `l0_refs`. Distillation is debounced per document across all sources: `HEARSAY_DISTILL_QUIET` (default `30s`, `0` disables) waits for a quiet period, capped by `HEARSAY_DISTILL_MAX_DELAY` (default `5m`) from the first enqueue. A due job stays due; an admitted worker waits for its due time within the stage deadline.
 
 ## L2: the graph
 
@@ -192,7 +221,11 @@ second decision path. Each answer is journaled atomically with the output it
 decided, against the effective input identities it read, so a rerun over the
 same inputs reuses it and an upgrade never reinterprets a past judgment. ACLs
 and operator deletion cover the journal. Workers report Jev's health through
-the `judgments` object in `/readyz`, without becoming unready.
+the `judgments` object in `/readyz`. A failed last judgment makes the worker
+unready until a successful judgment. Readiness reads only local initialization,
+private storage/control and last-known processing status; it never queries
+Postgres. Startup validates the schema, explicit `hearsay diagnose database`
+checks remain available, and deployed migrations run separately.
 
 Bundle assembly, search, standing, authorization, command and gesture
 application and deletion make no judgment calls. Confidence is not validated
@@ -267,9 +300,47 @@ Rules:
 - A decision a `work` source recorded is a stance with a `decision` entry: its id and decider, whether it is `current` or `superseded` and by which decision, and the L1 document holding its full record. It is served once, on the entity it belongs to — a workstream's bundle also serves the decisions it inherits from its project — and, like any stance, is held to the budget. `traverse` carries the same entry on the topic and stance nodes.
 - No code content. Entity ids and path patterns only.
 - Identical output regardless of which interface asked. That is the test of centralization.
-- Cacheable. The API keys encoded bundles by caller, scope, directive and a
-  committed revision of non-audit L0 events and L1/L2 writes. Every served
-  response still appends its own audit event.
+- Cacheable. The API retains at most 128 hot read requests and 8 MiB of
+  requests, encoded results and audit templates per serving bank. A separate
+  preparation bank has the same bounds. Requests include the operation and
+  whitespace-normalized arguments, human, agent and session. Argument field
+  order and duplicate fields are preserved for both identity and refresh so
+  they retain the operation decoder's semantics. An authoritative read proves
+  reach, inherited/container ACLs and session access under the loaded
+  configuration and trusted security epoch. Only that same caller and epoch
+  can reuse the result. Authentication runs on every HTTP and MCP request.
+  Hits consult the private local authority and completed-generation marker;
+  they perform no Postgres reach, ACL, session, watermark or audit operations.
+  Bundle, L0, L1, stance history, search, resolve and traversal share these
+  limits. Eviction, lost preparation and restart cause authorized misses.
+- The coordinator admits refresh of retained requests during projection.
+  Preparation uses the ordinary readers without producing response audits.
+  It keeps the serving bank separate and publishes the whole prepared bank
+  only after the matching completed window, generation and ownership fence
+  appear on the private boundary. Failed preparation exposes none of its
+  results. A preparation that begins while a security obligation waits for
+  a later window prepares nothing, so that window can run. Expected missing or refused targets leave the hot set. A miss can
+  observe newer committed content without completing a generation.
+  Responses include `freshness.generation`, `completed_at`, `age_seconds` and
+  `origin`: `completed_window` for prepared results or `authoritative_read`
+  for demand reads. Generation zero means no completed window is known.
+  Age measures time since completion, not a guaranteed freshness bound.
+  Authenticated `GET /v1/read-status` reports retained entry/byte bounds,
+  preparation size, hits, misses and the process's known publication state.
+- Security stamps remain independent of content generations. A pending or
+  untrusted authorization/deletion transition refuses hits and fallback reads.
+  The API discards invalidated results and drops retained requests on observed
+  deletion or policy invalidation. Retained arguments keep their admission's
+  redaction epoch through refresh. Preparation, publication and invalidation
+  purge older requests from both banks, including when deletion completed
+  before its notification arrived. Delayed notifications preserve requests
+  admitted after that deletion. Refresh and retention use security mutation
+  reservations; actual response delivery holds a publication reservation.
+  A completed content generation cannot authorize a superseded result.
+  Synchronous decisions and Discord commands advance a shared local content
+  revision so another API process cannot reuse the result that preceded them.
+  This invalidates disposable values without completing a window or altering
+  authorization grants.
 
 ## Read and assert API
 
@@ -284,13 +355,63 @@ Exposed over MCP and HTTP. Deliberately small.
 |`get_l1(id)`, `get_l0(id)`|Follow a pointer|
 |`get_session(assertion)`|Follow an assertion event to its ordered agent-session trace and audits|
 |`search(scope, query, limit?, since?, until?)`|Hybrid retrieval over L1 (embeddings, full text, rank fusion). Full text matches a document's `raw_text` and its distilled summary and outcome, so a distillation is found with no `embed` tier. `since` and `until` (RFC 3339) keep the documents created before `until` and last active at or after `since`; a malformed timestamp or `since` later than `until` is refused as invalid (400, code `invalid_request`). Returns documents, not answers, and `truncated`. See [Search](#search)|
-|`watch(scope, filter)`|Subscribe to new events on a scope once distilled. Notification only; consumers decide what to do. The per-document debounce can add up to the maximum delay before distillation becomes due, on top of worker poll and distillation time|
+|`watch(scope, filter, after?)`|Subscribe to events on a scope from the latest completed window. Notifications contain handles only. Failed or late windows increase notification age|
 |`assert(topic, position, evidence)`|Write a stance as an L0 event. Agents are principals|
 |`decide(decision_id, action, stance_id \| gesture_id)`|A person's own ratify, demote or undo of one stance, optionally carried by an agent. Writes the gesture ledger, no L0 event, and calls no model ([The `decide` call](#the-decide-call))|
 |`coverage(event_ids)`|Whether Hearsay covers each of up to 100 conversation message events: `pending`, `covered` with the ids of the current documents citing it, or `excluded`. Decided from the published distillation record, the current documents and deletions; holds no state and calls no model ([The `coverage` call](#the-coverage-call))|
 |`delete(event_ids, idempotency_id)`|The configured owner of a conversation source deletes messages of it, directly or with that source's agent carrying the request. Every revision of each named message is redacted through the operator deletion, under one deletion record and one `deletion` event, atomically and idempotently. Calls no model ([The `delete` call](#the-delete-call))|
 
 Pinning and topic merges are human actions taken in the tools people already use (see Human feedback loop). So are ratification and demotion there; `decide` is how an agent carries a person's own ratify, demote or undo of a stance.
+
+### The `watch` call
+
+Pass the returned opaque `w1` cursor as `after` to continue in feed order.
+Omitting it starts from the authoritative current moment, including the existing
+rule that transactions still open then can appear after they commit. A malformed
+cursor returns 400. Notifications keep only event, kind, source, time and document
+handles, oldest first, at most 100 per response. Source and kind filters, extension
+base kinds, hidden Work entities, current ACLs, effective reach and agent subscribe
+rights apply before retention. Each retained request binds the authenticated human,
+agent, session and trusted authorization stamp. Watch notifications require no
+additional audit; following their handles uses the read and audit contracts.
+
+The API registers `api-watches` as required projection work. Preparation captures
+a stable feed boundary no later than the distiller's committed cursor and refuses
+unfinished distillation in that range. It refreshes retained scope/filter requests
+with the existing authorized readers. The candidate history remains separate
+until the matching completed window, generation and ownership fence publish.
+A small durable control record retains the completed and candidate boundaries;
+it contains no notifications or knowledge. Restart can recover the completed
+boundary while rebuilding disposable histories from Postgres. A missing or
+incompatible completed boundary refuses serving until admitted recovery can
+establish it. A failed preparation never advances the completed boundary.
+
+Each serving and preparation bank is independently limited to 128 requests and
+8 MiB, with at most 512 notifications per history. At most 128 active watches
+wait in one API process; excess calls return 503. Requests unused for 30 minutes
+expire on lookup or preparation; refreshing a window does not extend their life.
+Retained cursor ranges wait
+on local notifications for up to 25 seconds without any Postgres operation,
+including reach and session lookup. Private durable generation and authorization
+subscriptions supply those wakeups when processes run separately. Request
+cancellation and API shutdown release the waiters.
+
+A restart, evicted request or cursor outside retained history uses authoritative
+catch-up, labeled `watch_cache_miss` in database accounting. Catch-up stops at the
+completed feed boundary, preserves the supplied cursor's committed-transaction
+exclusions and pages oldest first. It never moves a cursor to an evicted history's
+floor or announces a later unfinished window. Retained idle calls do not repeat
+catch-up. Responses include `freshness.generation`, `completed_at` and
+`age_seconds`; no completed generation has a zero completion time.
+
+Every protected watch delivery retains the authorization publication permit
+through transport write and flush. Revocation or loss of trusted control cancels
+active waits and refuses buffered delivery. Deletion and policy redaction epochs
+purge both banks, including retained scope/filter arguments, even after a missed
+invalidation notification. Refresh preserves each request's admission redaction
+epoch and checks it under the watch mutex before storing prepared data.
+Authenticated `GET /v1/watch-status` reports local entries, bytes, waiters, limits,
+hits, misses and the last observed completed generation without database access.
 
 ### Search
 
@@ -373,9 +494,46 @@ A refused request records nothing. Failures every call shares and that happen be
 
 Failures every call shares before it is dispatched keep their statuses and code-less bodies, as they do for `decide`.
 
-**A deleted message stays deleted.** The conversation source serializes each write of an artifact with the deletion of it, under one per-artifact lock taken inside the transaction that checks whether the artifact was deleted and writes the revision. A post of a deleted message, with the same or changed text, writes nothing and is answered `410` with `{"code": "deleted", "status": "deleted"}` ([docs/connector-contract.md](connector-contract.md#conversation-kern)); a post that overlaps a deletion either lands first and is redacted by it, or finds the artifact deleted. Once both have finished no readable revision of the artifact exists. Every other source keeps the connector contract's rule that a new revision after an operator deletion is admitted.
+**A deleted message stays deleted.** The conversation source serializes each write of an artifact with the deletion of it, under one per-artifact lock taken inside the transaction that checks whether the artifact was deleted and writes the revision. A queued post of a deleted message, with the same or changed text, writes nothing during replay and resolves its receipt as `{"code": "deleted", "status": "terminal"}` ([docs/connector-contract.md](connector-contract.md#conversation-kern)); a replay that overlaps a deletion either lands first and is redacted by it, or finds the artifact deleted. Once both have finished no readable revision of the artifact exists. Every other source keeps the connector contract's rule that a new revision after an operator deletion is admitted.
 
 ## Access control
+
+The private local authorization authority binds security epochs to the loaded
+configuration. Protected calls check it before both reusable and authoritative
+reads, then reserve response delivery through the actual write and flush.
+Permission/deletion changes close new admission and drain prior transmissions
+before becoming effective. Watches cancel on invalidation or lost trust.
+Disconnected clients, missed messages, pending fences and configuration
+mismatches grant no access; completed content generations grant no authorization.
+
+Source access changes and resync requests fence before acceptance. An event whose
+connector claims the access Postgres was last verified to hold changes nobody's
+access and takes no fence, so reads and watches of the completed window continue
+while ordinary events arrive. Claims are made by connector code from a validated
+request and compared with durable local evidence; an event without a claim, a new
+list in a container, a moved artifact, a deletion and an owed re-sync fence. Derived
+processing stages fence changes to effective reach and visibility. Completion
+requires durable, checked security evidence; deletion fences persist through the
+responsible cleanup lifecycle. After source work the coordinator admits a durable
+capture of exact settled source obligations before distillation. After assertion
+it admits an authoritative verification of all affected derived ACL provenance.
+Both retained and current source ACLs must cover each served grant. Missing or
+stale proof retains denial. Retirement checks unchanged security state and current
+assignment/ownership atomically; newer obligations remain pending. A pending
+deletion refuses reads, replay and other writes but not local acceptance, so events
+keep arriving durably while it is completed. Neither an L0
+receipt nor a worker completion establishes this proof. The authority refuses serving
+across the deployment while any fenced scope remains unproven. See the
+[authorization contract](../internal/authorization/README.md).
+
+Configuration and principal/agent policy are immutable within each process.
+Direct database or configuration edits require a coordinated stop, drain,
+invalidation and restart of serving and mutation participants. One deployment
+uses one configuration digest; mismatched peers and retained storage refuse
+startup. `hearsay reconfigure` moves retained storage to another configuration
+while every service is stopped: pending work, receipts, checkpoints and security
+obligations stay, trust starts over, and serving is refused until a window under
+the new configuration has verified every source.
 
 Four control points, from cheapest to most involved.
 
@@ -428,7 +586,25 @@ Agent classes:
 
 A class's rights are the agent's own. An agent that *carries* a person's decision through `decide` does not exercise them: the decision is the human's, the scope's ratify policy is checked against the human, and the agent is only recorded as the carrier. Any class that writes (worker and above) may carry; an observer may not. No class gains ratify, demote or merge authority from carrying.
 
-Every bundle served is itself an L0 audit event: who asked, on whose behalf, what scope, what was filtered.
+Every bundle response and authenticated session handle call durably appends its
+own audit to the local inbox before a protected response can be transmitted.
+Append atomically checks the response's original security stamp; a delayed
+append cannot cross deletion admission. Storage failure withholds the response.
+Each record retains the human and agent attribution, class, session and source,
+closed human-only ACL, returned ids and filtering counts. A bundle audit hashes
+the exact response bytes. Audits contain no query text, source content, prompts
+or completions. Refused handles retain their status and omit target/returned ids.
+
+The owner replays captured audits in sequence during admitted housekeeping,
+after security/deletion reconciliation. Later arrivals remain above the fixed
+cutoff for a later window. The ordinary L0 receipt transaction commits the event
+and replay ledger together; retries after an uncertain commit or lost local
+outcome reuse the original receipt and event identity. Each appears once
+logically in Postgres. Replay retains security mutation fencing through commit
+and local outcome, rechecks local deletion outcomes and refuses removed
+provenance. Deletion also tombstones pending audit residue. Session traces and
+evaluation see replayed audits ordered by occurrence time, preserving attribution
+when an agent's next action reaches Postgres before its audit.
 
 ## Deletion and provenance
 
@@ -458,6 +634,66 @@ Configuration is read once, at startup: a change to it is a deploy, and every pr
 
 One Postgres with pgvector and full-text search holds all four layers. Vectors are an index on the L1 table, not a separate store. L2 is relational with recursive CTEs for hierarchy and supersession; it is small and shallow enough that a graph database is not warranted at the start, and the layering allows moving L2 alone later.
 
+Accepted asynchronous work is held in a connectors-owned bbolt inbox on retained
+local storage. Its transaction commits and syncs before returning a receipt;
+Postgres remains authoritative for every knowledge layer. Stable owner/kind/identity
+keys deduplicate producer retries, and cursor/resync changes can commit atomically
+with accepted work. Unresolved work survives restart and retention, with explicit
+refusal on capacity or storage failure.
+
+Separate API, worker and source-sharded connectors processes use authenticated
+private clients instead of opening the embedded database. The owner has one
+exclusive writer lock and a listener distinct from public routes. Messages bind
+to the deployment, configuration digest and protocol version. Durable cutoffs,
+versioned stage/completion and invalidation state, monotonic ownership fences and
+projection prepare/publish messages provide coordination storage; stage owners
+decide their business completion barriers. See
+[durable owner configuration](config.md#durable-owner-and-private-clients) for
+storage, identity, private connectivity, retention and recovery requirements.
+
+Supported packaging runs one process per role. Only connectors mounts retained
+inbox storage; separate services reach its authenticated private listener. Root
+filesystems are read-only and the owner's private directory is writable by its
+uid. Named volumes/PVCs survive replacement, with exclusive file ownership and
+Recreate rollout. All old participants stop before a protocol replacement.
+Retained-volume recovery preserves accepted work and the active cutoff; storage
+loss is a distinct incident. Back up Postgres together with the stopped inbox,
+configuration and deployment identity. Drain and compatibility requirements for
+rollback are in [the operator guide](deploy.md#drain-and-rollback).
+
+The inbox owner hosts the processing coordinator on UTC quarter-hour boundaries.
+Each window retains its identity, fixed cutoff and stage progress across restart.
+Captured ingestion must have confirmed committed or permitted terminal outcomes
+before source collection, exposure/resync and downstream processing are admitted.
+Source-generated emissions commit through receipt replay in the same window;
+unrelated later arrivals remain pending. Distillation, assertions and
+housekeeping run consecutively. Deferred or failed work retains the active
+window for admitted recovery; an overrun cannot admit an overlapping batch.
+
+Authoritative replay and worker writes reserve commit admission durably before
+taking a deployment-scoped shared PostgreSQL transaction lock. Admission is
+rechecked under the lock and immediately before the outer COMMIT, and the lock
+lasts through COMMIT/ROLLBACK. Ownership or assignment replacement closes local
+admission first. Outstanding or uncertain reservations require the matching
+exclusive PostgreSQL lock through the durable replacement; a transaction already
+eligible may finish before replacement becomes effective. Reservation-free
+ownership stays local. Incomplete handoffs and uncertain transactions survive
+restart without expiry; unavailable recovery leaves admission blocked and local
+status reports `ownership_commit_recovery`. See the
+[commit and handoff contract](../internal/control/README.md#exclude-authoritative-commits-during-handoff)
+for lock order, private retries and protocol-compatible drain requirements.
+Ownership fencing does not replace authorization or deletion scope fencing.
+
+Projection participants register bounded preparation through the private control
+boundary. A completed generation publishes in one local transaction only after
+pipeline and registered preparation barriers succeed. Failed preparations leave
+the previous completed generation current. Consumers stage data by generation
+and observe its publication marker before exposing it. A content generation
+never establishes permission. Local status includes cutoff, stage, failure,
+retry, backlog, overrun and the last successful generation's age. The command
+`hearsay window-status` reads that status without Postgres. See
+[the coordinator contract](../internal/window/README.md) for admission and recovery.
+
 Four processes:
 
 - Connectors. One process can host multiple source instances; `--source`
@@ -465,6 +701,18 @@ Four processes:
 - Distiller. L0 to L1. Stateless, parallel, retryable. Cheap model. Distillation is debounced per document in the queue, with `HEARSAY_DISTILL_QUIET` (default `30s`, `0` disables) and `HEARSAY_DISTILL_MAX_DELAY` (default `5m`, measured from the first enqueue). The pump enqueues in the transaction that saves its feed cursor, so `watch` withholds events while a distill job is unfinished. Operator deletion and waiting GitHub commands expedite pending distillation; later events never postpone an already-due job.
 - Assertion worker. L1 to L2. Serialized per scope. Better model, low volume.
 - API. Bundle assembly, MCP and HTTP endpoints, interface adapters, audit.
+
+Distiller and assertion services wait on the private control boundary for bounded
+stage assignments. Feed pumps, hierarchy/reaction/command followers, entity seeding,
+sweeps, job retries and queue maintenance access Postgres only during admission.
+Their feed cursors commit with the jobs or graph updates they imply. Active job
+attempts retain heartbeats, per-key serialization and lease-checked write
+transactions. Drains include initial debounce deadlines in the same stage and
+report committed progress, deferred retry times or failures. The coordinator
+admits recovery; workers hold no Postgres listener or background polling loop
+between assignments. Losing admission cancels and joins all owned processing
+before a completion can be reported.
+
 
 Self-hosted per organization. Containers, one compose file to start, and a Helm chart for Kubernetes.
 

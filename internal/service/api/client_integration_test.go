@@ -15,8 +15,9 @@ import (
 )
 
 type client struct {
-	server     *httptest.Server
-	credential func(id string) string
+	server      *httptest.Server
+	credential  func(id string) string
+	admitAudits func(*testing.T)
 }
 
 func testCredential(id string) string { return "test-" + id + "-api-credential" }

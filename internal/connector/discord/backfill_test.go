@@ -15,6 +15,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/kpenfound/hearsay/internal/connector"
+	"github.com/kpenfound/hearsay/internal/connector/connectortest"
 	"github.com/kpenfound/hearsay/internal/connector/discord"
 	"github.com/kpenfound/hearsay/internal/poll"
 )
@@ -412,4 +413,20 @@ func TestBackfillAndGatewayUseSameMessageIdentity(t *testing.T) {
 	if len(events) != 2 || !reflect.DeepEqual(first, events[1]) {
 		t.Errorf("gateway and REST events differ: %+v / %+v", first, events)
 	}
+}
+
+func TestDurableRuntimeBackfillRecovery(t *testing.T) {
+	f := &restFixture{}
+	f.messages = []map[string]any{f.message(testChannel, "1551744840499200011")}
+	server := httptest.NewServer(http.HandlerFunc(f.serve))
+	defer server.Close()
+	connectortest.BackfillRecovery(t, discordSource(server.URL), discord.Factory, 1)
+}
+
+func TestDurableRuntimeStreamRecovery(t *testing.T) {
+	f := &restFixture{gatewayMessage: true}
+	f.messages = []map[string]any{f.message(testChannel, "1551744840499200011")}
+	server := httptest.NewServer(http.HandlerFunc(f.serve))
+	defer server.Close()
+	connectortest.StreamRecovery(t, discordSource(server.URL), discord.Factory, 1)
 }

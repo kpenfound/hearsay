@@ -7,13 +7,14 @@ import (
 	"slices"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/kpenfound/hearsay/internal/connector"
+	"github.com/kpenfound/hearsay/internal/control"
 	"github.com/kpenfound/hearsay/internal/l0"
 	"github.com/kpenfound/hearsay/internal/l1"
 	"github.com/kpenfound/hearsay/internal/queue"
-	"github.com/kpenfound/hearsay/internal/telemetry"
 )
 
 // Consumer is the name this service reads the change feed under. One name for
@@ -22,9 +23,6 @@ const Consumer = "distiller"
 
 // The pump's defaults.
 const (
-	// DefaultPumpInterval is how often the feed is read when it was empty last
-	// time. It bounds how long a new event waits to be enqueued.
-	DefaultPumpInterval = 2 * time.Second
 	// DefaultPumpBatch is how many events one read takes. A full batch means
 	// there is more, and the pump goes round again without waiting.
 	DefaultPumpBatch = 200
@@ -39,17 +37,12 @@ type PumpOptions struct {
 	// MaxDelay caps the debounce from the first enqueue. With Quiet > 0,
 	// it must be at least Quiet.
 	MaxDelay time.Duration
-	// Interval is how long the pump waits after a read that found nothing.
-	Interval time.Duration
 	// Batch is how many events one read takes, held to what one read of the
 	// feed returns.
 	Batch int
 }
 
 func (o PumpOptions) withDefaults() PumpOptions {
-	if o.Interval <= 0 {
-		o.Interval = DefaultPumpInterval
-	}
 	if o.Batch <= 0 {
 		o.Batch = DefaultPumpBatch
 	}
@@ -82,38 +75,6 @@ func NewPump(pool *pgxpool.Pool, opts PumpOptions) *Pump {
 	}
 }
 
-// Run reads the feed until ctx is cancelled, and returns nil when it stops that
-// way. A read that fails is logged and retried at the next tick: the feed is a
-// cursor over a table, so nothing is lost by being late.
-func (p *Pump) Run(ctx context.Context) error {
-	log := telemetry.Logger(ctx)
-	log.InfoContext(ctx, "reading the l0 change feed",
-		"consumer", Consumer, "interval", p.opts.Interval.String(), "batch", p.opts.Batch)
-
-	tick := time.NewTicker(p.opts.Interval)
-	defer tick.Stop()
-	for {
-		for ctx.Err() == nil {
-			progress, err := p.Once(ctx)
-			if err != nil {
-				if ctx.Err() == nil {
-					log.ErrorContext(ctx, "reading the l0 change feed failed", "error", err)
-				}
-				break
-			}
-			if progress.Events < p.opts.Batch {
-				break
-			}
-		}
-		select {
-		case <-ctx.Done():
-			log.InfoContext(ctx, "stopped reading the l0 change feed")
-			return nil
-		case <-tick.C:
-		}
-	}
-}
-
 // Progress is what one read of the feed did.
 type Progress struct {
 	// Events is how many events the read returned. A number equal to the batch
@@ -131,6 +92,9 @@ type Progress struct {
 // and the cursor has moved past them, or neither happened and the batch is read
 // again. Enqueueing is deduplicated on (kind, target).
 func (p *Pump) Once(ctx context.Context) (Progress, error) {
+	if err := control.Check(ctx); err != nil {
+		return Progress{}, err
+	}
 	from, err := p.cursors.Load(ctx, Consumer)
 	if err != nil {
 		return Progress{}, err
@@ -143,51 +107,47 @@ func (p *Pump) Once(ctx context.Context) (Progress, error) {
 		return Progress{Cursor: from}, nil
 	}
 
-	tx, err := p.pool.Begin(ctx)
-	if err != nil {
-		return Progress{}, fmt.Errorf("enqueueing distillations: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
 	progress := Progress{Events: len(changes), Cursor: changes[len(changes)-1].Cursor}
-
-	seen := map[string]bool{}
-	events := l0.New(tx)
-	for _, change := range changes {
-		target, ok, err := TargetOf(ctx, change.Event, events)
-		if err != nil {
-			return Progress{}, err
-		}
-		head, headed, err := threadHeadOf(ctx, change.Event, events)
-		if err != nil {
-			return Progress{}, err
-		}
-		for _, target := range []struct {
-			id string
-			ok bool
-		}{{target, ok}, {head, headed}} {
-			if !target.ok || seen[target.id] {
-				continue
-			}
-			seen[target.id] = true
-
-			req := queue.Request{Kind: JobKind(), TargetID: target.id}
-			if p.opts.Quiet > 0 {
-				req.Debounce = &queue.Debounce{Quiet: p.opts.Quiet, Max: p.opts.MaxDelay}
-			}
-			enqueued, err := queue.Enqueue(ctx, tx, req)
+	err = queue.InJobTransaction(ctx, p.pool, func(tx pgx.Tx) error {
+		seen := map[string]bool{}
+		events := l0.New(tx)
+		for _, change := range changes {
+			target, ok, err := TargetOf(ctx, change.Event, events)
 			if err != nil {
-				return Progress{}, err
+				return err
 			}
-			if enqueued.Stored {
-				progress.Jobs++
+			head, headed, err := threadHeadOf(ctx, change.Event, events)
+			if err != nil {
+				return err
+			}
+			for _, target := range []struct {
+				id string
+				ok bool
+			}{{target, ok}, {head, headed}} {
+				if !target.ok || seen[target.id] {
+					continue
+				}
+				seen[target.id] = true
+
+				req := queue.Request{Kind: JobKind(), TargetID: target.id}
+				if p.opts.Quiet > 0 {
+					req.Debounce = &queue.Debounce{Quiet: p.opts.Quiet, Max: p.opts.MaxDelay}
+				}
+				enqueued, err := queue.Enqueue(ctx, tx, req)
+				if err != nil {
+					return err
+				}
+				if enqueued.Stored {
+					progress.Jobs++
+				}
 			}
 		}
-	}
-	if _, err := l0.NewCursors(tx).Save(ctx, Consumer, progress.Cursor); err != nil {
-		return Progress{}, err
-	}
-	if err := tx.Commit(ctx); err != nil {
+		if _, err := l0.NewCursors(tx).Save(ctx, Consumer, progress.Cursor); err != nil {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
 		return Progress{}, fmt.Errorf("enqueueing distillations: %w", err)
 	}
 	return progress, nil

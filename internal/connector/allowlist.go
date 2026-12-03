@@ -2,11 +2,14 @@ package connector
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"sync/atomic"
 
+	"github.com/kpenfound/hearsay/internal/inbox"
 	"github.com/kpenfound/hearsay/internal/telemetry"
 )
 
@@ -77,15 +80,17 @@ func (a Allowlist) Allows(source, container string) bool {
 // restarts — is [Runtime], which builds one of these per source it hosts. This
 // is the part of it that decides what may be written, which the contract fixes.
 type Gate struct {
-	sink    Sink
-	source  string
-	kinds   map[Kind]bool
-	allow   Allowlist
-	dropped atomic.Int64
+	sink       Sink
+	acceptance Acceptance
+	source     string
+	kinds      map[Kind]bool
+	allow      Allowlist
+	dropped    atomic.Int64
 
-	resyncs  ResyncStore
-	wake     chan struct{}
-	pollWake chan struct{}
+	resyncs         ResyncStore
+	resyncAdmission func(context.Context, string, string, func(context.Context) error) error
+	wake            chan struct{}
+	pollWake        chan struct{}
 
 	commands CommandApplier
 	readOnly bool
@@ -119,6 +124,18 @@ func (g *Gate) Retract(ctx context.Context, ev Event) error {
 func (g *Gate) emit(ctx context.Context, ev Event, retraction bool) error {
 	ev, ok, err := g.admit(ctx, ev, retraction)
 	if err != nil || !ok {
+		return err
+	}
+	if g.acceptance != nil {
+		raw, err := json.Marshal(ev)
+		if err != nil {
+			return fmt.Errorf("encoding accepted event: %w", err)
+		}
+		sum := sha256.Sum256(raw)
+		_, err = g.acceptance.Accept(ctx, "runtime", fmt.Sprintf("%x", sum), raw)
+		if errors.Is(err, inbox.ErrExpired) {
+			return nil
+		}
 		return err
 	}
 	return g.sink.Emit(ctx, ev)
@@ -197,7 +214,14 @@ func (g *Gate) RequestResync(ctx context.Context, container string) error {
 	if !g.allow.Allows(g.source, container) {
 		return nil
 	}
-	if err := g.resyncs.Owe(ctx, g.source, container); err != nil {
+	owe := func(ctx context.Context) error { return g.resyncs.Owe(ctx, g.source, container) }
+	var err error
+	if g.resyncAdmission != nil {
+		err = g.resyncAdmission(ctx, g.source, container, owe)
+	} else {
+		err = owe(ctx)
+	}
+	if err != nil {
 		return fmt.Errorf("recording that container %s of source %s owes a re-sync: %w", container, g.source, err)
 	}
 	select {

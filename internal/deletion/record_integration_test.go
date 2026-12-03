@@ -430,6 +430,15 @@ func TestARereadOfARebuiltDocumentRedactsTheStanceItReplaces(t *testing.T) {
 	}
 	doc := stored.Document
 	doc.Text, doc.RawText, doc.Body.Summary = "Rotate the key before Friday.", "Rotate the key before Friday.", "Rotate the key before Friday."
+	clean := connector.Event{Source: src, NativeID: project + "#1@clean", Kind: connector.KindIssue, Time: doc.Time.Created, ACL: public,
+		Payload: connector.Payload{Artifact: project + "#1", Title: doc.Text, Revision: &connector.Revision{Token: "clean", EditedAt: doc.Time.Updated.Add(time.Hour)},
+			Container: connector.Container{Kind: connector.ContainerRepository, NativeID: project}, Author: &connector.Identity{Source: src, Kind: connector.IdentityUser, NativeID: "u1"}}}
+	if _, err := l0.New(w.pool).Append(ctx, clean); err != nil {
+		t.Fatal(err)
+	}
+	doc.L0Refs = []string{connector.EventID(clean.Source, clean.NativeID)}
+	doc.Time.Updated, doc.Time.LastActivity = clean.Payload.Revision.EditedAt, clean.Payload.Revision.EditedAt
+
 	if err := pgx.BeginFunc(ctx, w.pool, func(tx pgx.Tx) error {
 		if _, err := l1.New(tx).Put(ctx, doc); err != nil {
 			return err

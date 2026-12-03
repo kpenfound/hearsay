@@ -15,7 +15,7 @@ func TestAPIAuthenticatesBeforeCallingOnBothTransports(t *testing.T) {
 	t.Setenv("HEARSAY_TEST_HUMAN_AUTH", "test-human-api-credential")
 	t.Setenv("HEARSAY_TEST_OTHER_AUTH", "test-other-api-credential")
 	t.Setenv("HEARSAY_TEST_AGENT_AUTH", "test-agent-api-credential")
-	calls, err := api.NewCalls(nil, config.Repo{Principals: []principal.Principal{
+	calls, err := trustedCalls(t, nil, config.Repo{Principals: []principal.Principal{
 		{ID: "kyle", Kind: principal.KindHuman, TokenEnv: "HEARSAY_TEST_HUMAN_AUTH"},
 		{ID: "sam", Kind: principal.KindHuman, TokenEnv: "HEARSAY_TEST_OTHER_AUTH"},
 		{ID: "shed", Kind: principal.KindAgent, Class: principal.ClassWorker, TokenEnv: "HEARSAY_TEST_AGENT_AUTH"},
@@ -82,7 +82,7 @@ func TestAPIFailsClosedWithoutDistinctConfiguredSecrets(t *testing.T) {
 				t.Setenv("HEARSAY_TEST_SHARED_A", "shared-test-credential")
 				t.Setenv("HEARSAY_TEST_SHARED_B", "shared-test-credential")
 			}
-			if _, err := api.NewCalls(nil, config.Repo{Principals: tc.principals}, nil); err == nil {
+			if _, err := trustedCalls(t, nil, config.Repo{Principals: tc.principals}, nil); err == nil {
 				t.Fatal("NewCalls accepted unusable API authentication")
 			}
 		})

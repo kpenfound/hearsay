@@ -16,9 +16,15 @@ import (
 // Handler authenticates and validates one artifact, then emits it and completes
 // project access propagation before the shared push handler can answer 202.
 func (c *Connector) Handler(sink connector.Sink) http.Handler {
-	reader, _ := sink.(connector.ArtifactReader)
 	c.shared.attach(c.source, sink)
-	return push.Handler(push.Options[Request]{
+	return push.Handler(c.options(sink))
+}
+
+func (c *Connector) options(sink connector.Sink) push.Options[Request] {
+	reader, _ := sink.(connector.ArtifactReader)
+
+	return push.Options[Request]{
+		Accepted: func() { c.last.Store(time.Now().UnixNano()) },
 		Authenticate: func(_ context.Context, token string) (string, bool) {
 			if id, ok := c.tokens.Match(token); ok {
 				return id, true
@@ -26,21 +32,9 @@ func (c *Connector) Handler(sink connector.Sink) http.Handler {
 			return c.excluded.Match(token)
 		},
 		Process: func(ctx context.Context, poster string, req Request) (push.Result, error) {
-			if !c.posters[poster] {
-				return push.Result{}, push.Refuse(push.ErrForbidden, "poster is not allowed by posters")
-			}
-			artifact, err := c.validate(req)
+			artifact, err := c.check(poster, req)
 			if err != nil {
 				return push.Result{}, err
-			}
-			if req.fields["author"] {
-				p, ok := c.principals[req.Author]
-				if !c.attributors[poster] {
-					return push.Result{}, push.Refuse(push.ErrForbidden, "poster is not allowed to attribute author")
-				}
-				if !ok || (p.Kind != principal.KindHuman && p.Kind != principal.KindAgent) {
-					return push.Result{}, push.Refuse(push.ErrForbidden, "author is not a configured human or agent principal")
-				}
 			}
 			if reader == nil {
 				return push.Result{}, errors.New("work requires an artifact reader")
@@ -65,7 +59,7 @@ func (c *Connector) Handler(sink connector.Sink) http.Handler {
 			}
 			return push.Result{Event: ev, NoContent: !held}, err
 		},
-	})
+	}
 }
 
 func (c *Connector) identity(id string) connector.Identity {
@@ -97,22 +91,12 @@ func (c *Connector) event(ctx context.Context, reader connector.ArtifactReader, 
 	ev.Kind = connector.KindIssue
 	switch r.Kind {
 	case "project":
-		if len(r.Repos) == 0 {
-			ev.ACL = connector.ACL{{Kind: connector.ACLIdentity, Source: c.source, NativeID: poster}}
-			if author.NativeID != poster {
-				ev.ACL = append(ev.ACL, connector.ACLEntry{Kind: connector.ACLIdentity, Source: c.source, NativeID: author.NativeID})
-			}
-		} else {
-			refs := make([]connector.ContainerRef, 0, len(r.Repos))
-			for _, repo := range r.Repos {
-				refs = append(refs, connector.ContainerRef{Source: repo.Source, NativeID: repo.Project})
-				ev.Payload.Touches = append(ev.Payload.Touches, connector.Touch{Source: repo.Source, Project: repo.Project})
-			}
-			refs, key, err := connector.CanonicalContainers(refs)
-			if err != nil {
-				return connector.Event{}, err
-			}
-			ev.ACL = connector.ACL{{Kind: connector.ACLContainers, NativeID: key, Containers: refs}}
+		var err error
+		if ev.ACL, err = c.projectACL(poster, author.NativeID, r.Repos); err != nil {
+			return connector.Event{}, err
+		}
+		for _, repo := range r.Repos {
+			ev.Payload.Touches = append(ev.Payload.Touches, connector.Touch{Source: repo.Source, Project: repo.Project})
 		}
 	case "workstream", "update":
 		project, ok, err := reader.CurrentArtifact(ctx, c.source, r.Project)
@@ -168,4 +152,43 @@ func (c *Connector) emit(ctx context.Context, sink connector.Sink, reader connec
 	}
 	c.last.Store(time.Now().UnixNano())
 	return nil
+}
+
+func (c *Connector) check(poster string, req Request) (string, error) {
+	if !c.posters[poster] {
+		return "", push.Refuse(push.ErrForbidden, "poster is not allowed by posters")
+	}
+	artifact, err := c.validate(req)
+	if err != nil {
+		return "", err
+	}
+	if req.fields["author"] {
+		p, ok := c.principals[req.Author]
+		if !c.attributors[poster] {
+			return "", push.Refuse(push.ErrForbidden, "poster is not allowed to attribute author")
+		}
+		if !ok || (p.Kind != principal.KindHuman && p.Kind != principal.KindAgent) {
+			return "", push.Refuse(push.ErrForbidden, "author is not a configured human or agent principal")
+		}
+	}
+	return artifact, nil
+}
+
+func (c *Connector) projectACL(poster, author string, repos []Repo) (connector.ACL, error) {
+	if len(repos) == 0 {
+		acl := connector.ACL{{Kind: connector.ACLIdentity, Source: c.source, NativeID: poster}}
+		if author != poster {
+			acl = append(acl, connector.ACLEntry{Kind: connector.ACLIdentity, Source: c.source, NativeID: author})
+		}
+		return acl, nil
+	}
+	refs := make([]connector.ContainerRef, 0, len(repos))
+	for _, repo := range repos {
+		refs = append(refs, connector.ContainerRef{Source: repo.Source, NativeID: repo.Project})
+	}
+	refs, key, err := connector.CanonicalContainers(refs)
+	if err != nil {
+		return nil, err
+	}
+	return connector.ACL{{Kind: connector.ACLContainers, NativeID: key, Containers: refs}}, nil
 }

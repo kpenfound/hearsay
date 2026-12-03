@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -27,10 +28,9 @@ var (
 // configured a database" from "the database refused me".
 var ErrNoDatabaseURL = errors.New("no database url: pass --database-url or set HEARSAY_DATABASE_URL")
 
-// Open opens the connection pool and proves it works, without looking at the
-// schema. It is what `hearsay migrate` uses, because a database with no schema
-// yet is exactly the case migrating exists for; everything else wants
-// [Connect].
+// Open opens the pool and proves reachability without reading the schema.
+// Administrative callers may use it on an unmigrated database; service
+// commands use [Connect].
 //
 // Errors never carry the URL: pgx redacts the password from its own parse
 // errors, and nothing here puts the string back in.
@@ -38,7 +38,7 @@ func Open(ctx context.Context, url string) (*pgxpool.Pool, error) {
 	if url == "" {
 		return nil, ErrNoDatabaseURL
 	}
-	cfg, err := pgxpool.ParseConfig(url)
+	cfg, err := PoolConfig(url)
 	if err != nil {
 		return nil, fmt.Errorf("parsing the database url: %w", err)
 	}
@@ -46,7 +46,7 @@ func Open(ctx context.Context, url string) (*pgxpool.Pool, error) {
 	if err != nil {
 		return nil, fmt.Errorf("connecting to postgres: %w", err)
 	}
-	if err := pool.Ping(ctx); err != nil {
+	if err := pool.Ping(validationContext(ctx)); err != nil {
 		pool.Close()
 		return nil, fmt.Errorf("connecting to postgres: %w", err)
 	}
@@ -62,9 +62,62 @@ func Connect(ctx context.Context, url string) (*pgxpool.Pool, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := CheckSchema(ctx, pool); err != nil {
+	if err := CheckSchema(validationContext(ctx), pool); err != nil {
 		pool.Close()
 		return nil, err
 	}
 	return pool, nil
+}
+
+// IdleExpiry is the initial pooled idle connection target.
+const IdleExpiry = 30 * time.Second
+
+// IdleCleanupPeriod bounds the local cleanup scan interval.
+const IdleCleanupPeriod = time.Second
+
+// PoolConfig applies quiet pool policy and attaches content-free accounting.
+// An explicit pool_max_conn_idle_time overrides the initial expiry target.
+// Both minimums are always zero; cleanup never opens connections or pings.
+func PoolConfig(url string) (*pgxpool.Config, error) {
+	if url == "" {
+		return nil, ErrNoDatabaseURL
+	}
+	cfg, err := pgxpool.ParseConfig(url)
+	if err != nil {
+		return nil, fmt.Errorf("parsing the database url: %w", err)
+	}
+	base, err := pgx.ParseConfig(url)
+	if err != nil {
+		return nil, fmt.Errorf("parsing the database parameters: %w", err)
+	}
+	if _, explicit := base.RuntimeParams["pool_max_conn_idle_time"]; !explicit {
+		cfg.MaxConnIdleTime = IdleExpiry
+	}
+	cfg.MinConns = 0
+	cfg.MinIdleConns = 0
+	cfg.HealthCheckPeriod = min(IdleCleanupPeriod, cfg.MaxConnIdleTime)
+	if cfg.HealthCheckPeriod <= 0 {
+		return nil, errors.New("pool idle expiry must be positive")
+	}
+	cfg.ShouldPing = func(context.Context, pgxpool.ShouldPingParams) bool { return false }
+	activity := &Activity{}
+	cfg.ConnConfig.Tracer = activity
+	cfg.ConnConfig.DialFunc = activity.dial(cfg.ConnConfig.DialFunc)
+	return cfg, nil
+}
+
+// PoolActivity returns the shared pool and dedicated connection accountant.
+func PoolActivity(pool *pgxpool.Pool) *Activity {
+	if pool == nil {
+		return nil
+	}
+	activity, _ := pool.Config().ConnConfig.Tracer.(*Activity)
+	return activity
+}
+
+func validationContext(ctx context.Context) context.Context {
+	if wake(ctx) == Diagnostic {
+		return ctx
+	}
+	return WithWake(ctx, Startup)
 }

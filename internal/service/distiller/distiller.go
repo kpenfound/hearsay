@@ -3,10 +3,9 @@
 // it runs can be run again, and re-running one for a conversation produces the
 // same document.
 //
-// It is two loops over one database. The pump reads the L0 change feed and
-// enqueues a `distill` job for the document each event belongs to; the worker
-// claims those jobs and distils. They are separate because events arrive in
-// bursts and documents do not: the queue debounces each document, waiting for
+// During an admitted stage the pump reads the L0 change feed and enqueues
+// a `distill` job for each document; the worker drains those jobs.
+// Events arrive in bursts and documents do not: the queue debounces each document, waiting for
 // --distill-quiet without further events, capped by --distill-max-delay from
 // its first enqueue. A burst then costs one model call. Zero Quiet keeps
 // ordinary pending-job deduplication. An agent's session, turn and tool
@@ -18,21 +17,22 @@
 //
 // What a document is, and what may be stored in one, is internal/l1's. What
 // this package owns is the prompts, the schema an answer has to satisfy, the
-// outcome questions, and the loops.
-// Health probes are served on :8082 by default; readiness checks the database
-// and schema.
+// outcome questions, and bounded stage execution.
+// Health probes are served on :8082 by default; readiness reports local role status.
 package distiller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
-	"fmt"
 	"net"
-	"sync"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/kpenfound/hearsay/internal/config"
+	"github.com/kpenfound/hearsay/internal/control"
+	"github.com/kpenfound/hearsay/internal/db"
+	"github.com/kpenfound/hearsay/internal/inbox"
 	"github.com/kpenfound/hearsay/internal/llm"
 	"github.com/kpenfound/hearsay/internal/queue"
 	"github.com/kpenfound/hearsay/internal/service"
@@ -59,6 +59,10 @@ func JobKind() queue.Kind { return queue.Kind{Name: JobKindName} }
 
 // Deps are what the process builds and hands to [Run].
 type Deps struct {
+	// Readiness receives local stage and dependency reports. Nil creates one for this run.
+	Readiness *service.Readiness
+	// Control is the authenticated private durable boundary; only connectors opens storage.
+	Control inbox.Backend
 	// Listener is an optional pre-bound probe listener, useful in tests.
 	Listener net.Listener
 	// Listen is the probe address when Listener is nil; empty uses DefaultListen.
@@ -71,8 +75,7 @@ type Deps struct {
 	// says there is nothing to distil, and waits to be stopped.
 	LLM llm.Registry
 	// Judgments is Jev, which decides every document's outcome. It is
-	// required whenever LLM is set. Readiness reports it without depending on
-	// it.
+	// required whenever LLM is set. Readiness reports its last-known health.
 	Judgments llm.Judgments
 	// Pump tunes the feed reader. The zero value is the defaults.
 	Pump PumpOptions
@@ -81,17 +84,28 @@ type Deps struct {
 	Concurrency int
 }
 
-// Run works the queue and reads the feed until ctx is cancelled, and returns
-// nil when it stops that way.
-//
-// The two loops stop together: a process running one of them is not doing the
-// job — a pump with no worker fills the queue, and a worker with no pump runs
-// dry — so the first to return stops the other, the way `hearsay all` treats
-// the four services.
+// Run waits for private stage admissions and serves probes until cancellation.
+// Feed consumption, job processing and maintenance execute only during admission;
+// a missing control boundary leaves processing idle.
 func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
+	if deps.Control == nil {
+		backend, _, err := service.OpenControl(ctx, cfg, false)
+		if err != nil {
+			return err
+		}
+		deps.Control = backend
+	}
+
 	if deps.Pool == nil {
 		return errors.New("the distiller needs a database: pass --database-url or set HEARSAY_DATABASE_URL")
 	}
+	local, stopReadiness, err := service.InitializeReadiness(ctx, deps.Pool, deps.Control, cfg.Control, deps.Readiness)
+	if err != nil {
+		return err
+	}
+	defer stopReadiness()
+	ctx = service.WithReadiness(db.WithWake(ctx, db.Distillation), local)
+
 	addr := deps.Listen
 	if addr == "" {
 		addr = DefaultListen
@@ -100,13 +114,18 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 		return service.RunProbes(ctx, Name, addr, deps.Listener, deps.Pool, deps.Judgments)
 	}
 	if deps.LLM == nil {
+		local.ModelUnavailable()
 		log := telemetry.Logger(ctx)
 		log.WarnContext(ctx, "no model tiers: nothing is distilled, pass --config")
-		if err := probes(ctx); err != nil {
-			return err
-		}
-		log.InfoContext(ctx, "distiller stopped")
-		return nil
+		return service.RunAll(ctx, map[string]service.RunFunc{
+			"probes": probes,
+			"stages": func(ctx context.Context) error {
+				return control.RunParticipant(ctx, deps.Control, Name, []control.Stage{control.Distill, control.Housekeeping},
+					local.ObserveStage(func(context.Context, control.Assignment) (control.StageResult, error) {
+						return control.StageResult{Code: "model_unavailable"}, nil
+					}))
+			},
+		})
 	}
 	distiller, err := New(deps.Pool, deps.LLM, deps.Judgments, cfg)
 	if err != nil {
@@ -133,28 +152,52 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 		log.WarnContext(ctx, "no embed tier: documents are not embedded and search runs on full text alone")
 	}
 
-	ctx, stop := context.WithCancel(ctx)
-	defer stop()
-	loops := map[string]func(context.Context) error{
+	return service.RunAll(ctx, map[string]service.RunFunc{
 		"probes": probes,
-		"pump":   pump.Run,
-		"worker": worker.Run,
-	}
-	errs := make([]error, 0, len(loops))
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	for name, loop := range loops {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			defer stop()
-			if err := loop(ctx); err != nil {
-				mu.Lock()
-				errs = append(errs, fmt.Errorf("%s: %w", name, err))
-				mu.Unlock()
+		"stages": func(ctx context.Context) error {
+			handle, err := service.GuardSecurityStage(ctx, cfg.Repo, deps.Control, func(ctx context.Context, a control.Assignment) (control.StageResult, error) {
+				if a.Stage == control.Housekeeping {
+					jobs, err := worker.Maintain(ctx)
+					return stageResult(Progress{}, jobs), err
+				}
+				var progress Progress
+				for {
+					batch, err := pump.Once(ctx)
+					if err != nil {
+						return stageResult(progress, queue.DrainResult{}), err
+					}
+					progress.Events += batch.Events
+					progress.Jobs += batch.Jobs
+					progress.Cursor = batch.Cursor
+					if batch.Events < pump.opts.Batch {
+						break
+					}
+				}
+				jobs, err := worker.Drain(ctx)
+				return stageResult(progress, jobs), err
+			})
+			if err != nil {
+				return err
 			}
-		}()
+			return control.RunParticipant(ctx, deps.Control, Name, []control.Stage{control.Distill, control.Housekeeping}, local.ObserveStage(handle))
+		},
+	})
+}
+
+// StageEvidence records committed feed progress and remaining queue work.
+type StageEvidence struct {
+	Feed Progress          `json:"feed"`
+	Jobs queue.DrainResult `json:"jobs"`
+}
+
+func stageResult(feed Progress, jobs queue.DrainResult) control.StageResult {
+	evidence, _ := json.Marshal(StageEvidence{Feed: feed, Jobs: jobs})
+	code := ""
+	if !jobs.Complete() {
+		code = "work_deferred"
+		if jobs.Failed > 0 {
+			code = "jobs_failed"
+		}
 	}
-	wg.Wait()
-	return errors.Join(errs...)
+	return control.StageResult{Complete: jobs.Complete(), Code: code, Evidence: evidence, RetryAt: jobs.RetryAt}
 }

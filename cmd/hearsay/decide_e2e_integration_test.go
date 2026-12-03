@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -14,12 +15,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kpenfound/hearsay/internal/bundle"
+	"github.com/kpenfound/hearsay/internal/db"
 	"github.com/kpenfound/hearsay/internal/db/dbtest"
+	"github.com/kpenfound/hearsay/internal/inbox"
+	"github.com/kpenfound/hearsay/internal/l0"
 	"github.com/kpenfound/hearsay/internal/service/api"
 	"github.com/kpenfound/hearsay/internal/service/api/apitest"
+	"github.com/kpenfound/hearsay/internal/window"
 )
 
-func (r *e2eRun) callAs(who, agent string, mcp bool, call string, args any) (int, []byte) {
+func (r *e2eRun) requestAs(ctx context.Context, who, agent string, mcp bool, call string, args any) *http.Request {
 	r.t.Helper()
 	body, _ := json.Marshal(args)
 	path := "/v1/" + call
@@ -27,7 +33,7 @@ func (r *e2eRun) callAs(who, agent string, mcp bool, call string, args any) (int
 		path = "/mcp"
 		body = apitest.ToolCall(r.t, call, json.RawMessage(body))
 	}
-	req, err := http.NewRequestWithContext(r.t.Context(), http.MethodPost, "http://"+r.apiAddr+path, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+r.apiAddr+path, bytes.NewReader(body))
 	if err != nil {
 		r.t.Fatal(err)
 	}
@@ -38,6 +44,12 @@ func (r *e2eRun) callAs(who, agent string, mcp bool, call string, args any) (int
 		req.Header.Set(api.AgentHeader, agent)
 		req.Header.Set(api.AgentTokenHeader, r.tokens[agent])
 	}
+	return req
+}
+
+func (r *e2eRun) callAs(who, agent string, mcp bool, call string, args any) (int, []byte) {
+	r.t.Helper()
+	req := r.requestAs(r.t.Context(), who, agent, mcp, call, args)
 	code, got := r.do(req)
 	if !mcp || code != http.StatusOK {
 		return code, []byte(got)
@@ -75,23 +87,86 @@ func TestDecideEndToEnd(t *testing.T) {
 	t.Setenv("HEARSAY_DISTILL_QUIET", "0")
 
 	r := newE2ERun(t, tokens)
-	r.startAll(dir, "/healthz")
+	clock := &admittedStackClock{now: time.Now(), admit: make(chan struct{})}
+	r.startAllWithClock(dir, clock, "/healthz")
 	t.Logf("EVIDENCE: `hearsay all` (connectors %s, API %s), run in-process by cmd/hearsay's run() against Postgres, scratch database; model provider replaced by a stub at %s", r.hooks, r.apiAddr, stubServer.URL)
 
 	const proj = "work:projects:payments"
 	ts := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC).Format(time.RFC3339)
-	r.must("projects", map[string]any{"kind": "project", "project": "payments", "name": "Payments rewrite", "description": "Move settlement off the legacy queue.", "author": "kyle", "created_at": ts, "updated_at": ts})
-	r.must("projects", map[string]any{"kind": "decision", "project": "payments", "decision": "relay-1", "outcome": "Relayed: the owner wants jitter on every retry.", "decider": "chief_of_staff", "created_at": ts, "updated_at": ts})
+	projectReceipt := r.must("projects", map[string]any{"kind": "project", "project": "payments", "name": "Payments rewrite", "description": "Move settlement off the legacy queue.", "author": "kyle", "created_at": ts, "updated_at": ts})
+	decisionReceipt := r.must("projects", map[string]any{"kind": "decision", "project": "payments", "decision": "relay-1", "outcome": "Relayed: the owner wants jitter on every retry.", "decider": "chief_of_staff", "created_at": ts, "updated_at": ts})
 
+	for _, receipt := range []inbox.Receipt{projectReceipt, decisionReceipt} {
+		if status := r.receipt("projects", receipt.ID); status.Status != inbox.Pending {
+			t.Fatalf("accepted receipt = %+v, want pending before admission", status)
+		}
+	}
+	drainer := r.ingestion(dir, database)
+	pool, err := db.Connect(t.Context(), database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	prior, err := pool.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = prior.Rollback(context.WithoutCancel(t.Context())) }()
+	if _, err := prior.Exec(t.Context(), `SELECT pg_current_xact_id()`); err != nil {
+		t.Fatal(err)
+	}
+	defer r.recordFailureState(drainer.Backend, dir, database, clock)
+	r.drain(drainer, decisionReceipt.ID)
+	for _, receipt := range []inbox.Receipt{projectReceipt, decisionReceipt} {
+		if status := r.receipt("projects", receipt.ID); status.Status != inbox.Committed {
+			t.Fatalf("replayed receipt = %+v, want committed", status)
+		}
+	}
+
+	if code, raw := r.read("kyle", "get_bundle", map[string]string{"scope": proj}); !temporaryAuthorizationDenial(code, raw) {
+		t.Fatalf("bundle after receipt replay before derived reconciliation = %d %s, want authorization-unavailable 503", code, raw)
+	}
+
+	feedHeld := true
 	var topicID string
 	waitUntil(t, "relay-1 being served", 3*time.Minute, r.stderr, func() string {
-		b, _ := r.bundle("kyle", proj)
+		status, err := window.ReadStatus(t.Context(), drainer.Backend, clock.Now())
+		if err != nil {
+			t.Fatalf("reading private window status: %v", err)
+		}
+		if status.State != "complete" {
+			clock.advance()
+			return fmt.Sprintf("window state=%s stage=%s failure=%s", status.State, status.Window.Stage, status.Failure)
+		}
+		if feedHeld {
+			if status.Window.Cutoff < decisionReceipt.Sequence {
+				t.Fatalf("completed cutoff = %d, excludes decision receipt sequence %d", status.Window.Cutoff, decisionReceipt.Sequence)
+			}
+			changes, err := l0.New(pool).Changes(t.Context(), l0.Cursor{}, l0.Filter{Source: "projects"}, 1)
+			if err != nil || len(changes) != 0 {
+				t.Fatalf("feed behind older transaction = %+v, %v, want no eligible events", changes, err)
+			}
+			if err := prior.Rollback(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			feedHeld = false
+		}
+		code, raw := r.read("kyle", "get_bundle", map[string]string{"scope": proj})
+		if temporaryAuthorizationDenial(code, raw) {
+			clock.advance()
+			return string(raw)
+		}
+		var b bundle.Bundle
+		if code != http.StatusOK || json.Unmarshal(raw, &b) != nil {
+			t.Fatalf("get_bundle(%s) as kyle = %d %s", proj, code, raw)
+		}
 		for _, s := range b.Stances {
 			if s.Decision != nil && s.Decision.ID == "relay-1" {
 				topicID = s.TopicID
 				return ""
 			}
 		}
+		clock.advance()
 		return "relay-1 is not in the bundle yet"
 	})
 

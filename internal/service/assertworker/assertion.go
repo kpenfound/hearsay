@@ -13,6 +13,7 @@ import (
 	"github.com/kpenfound/hearsay/internal/l0"
 	"github.com/kpenfound/hearsay/internal/l1"
 	"github.com/kpenfound/hearsay/internal/l2"
+	"github.com/kpenfound/hearsay/internal/queue"
 )
 
 // IsAssertion reports whether an assert job's target is an L0 `assertion`
@@ -46,7 +47,7 @@ func AppendAssertion(ctx context.Context, pool *pgxpool.Pool, authority config.A
 		return false, err
 	}
 	written := false
-	err = pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+	err = queue.InJobTransaction(ctx, pool, func(tx pgx.Tx) error {
 		w := l2.New(tx)
 
 		if done, err := w.AssertionAppended(ctx, ev.ID); err != nil || done {
@@ -92,7 +93,7 @@ func AppendAssertion(ctx context.Context, pool *pgxpool.Pool, authority config.A
 // safe to run again.
 func PlaceDecision(ctx context.Context, pool *pgxpool.Pool, authority config.Authority, docID, scope string) (bool, error) {
 	written := false
-	err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+	err := queue.InJobTransaction(ctx, pool, func(tx pgx.Tx) error {
 		stored, err := l1.New(tx).Get(ctx, docID)
 		if errors.Is(err, l1.ErrNotFound) {
 			return nil

@@ -43,11 +43,11 @@
 // The access list is one `identity` entry, the owner. The posting agent is not
 // on it: it reads the messages only as an agent acting for the owner.
 //
-// A message posted again with the content the artifact's current revision holds
-// writes nothing and is answered with that revision's id. Different content is
-// a new revision of the same artifact that becomes the current one, whatever the
-// earlier revisions said, and is never a conflict. Every write goes through
-// [Connector.store], which is where a refusal to take a message back belongs.
+// At replay, content matching the artifact's current revision writes nothing
+// and records that revision's id in its receipt. Different content is
+// a new revision of the same artifact that becomes the current one. Service
+// requests return durable queued receipts; ingestion replay decides the stored,
+// unchanged or terminal deleted outcome under the artifact lock.
 //
 // The request, its responses and a worked example are the "Conversation"
 // section of docs/connector-contract.md; the source's configuration is

@@ -78,7 +78,7 @@ func newPostedWork(t *testing.T) *postedWork {
 	}
 	events := l0.New(pool)
 	gate := connector.NewGate(events, "projects", c.Describe(), connector.NewAllowlist(cfg.Repo.Sources...))
-	calls, err := api.NewCalls(pool, cfg.Repo, nil)
+	calls, err := trustedCalls(t, pool, cfg.Repo, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

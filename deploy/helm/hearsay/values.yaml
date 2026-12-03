@@ -1,6 +1,6 @@
 # Values for the Hearsay chart. docs/deploy.md ("Kubernetes with Helm") is the
-# guide. Three things have no default and the chart refuses to render without
-# them: image.tag, database.existingSecret, and one of the config forms.
+# guide. Required: image.tag, database.existingSecret, a config form,
+# control.deployment and control.existingSecret.
 #
 # No value here ever holds a secret. Secrets are referenced by the name of a
 # Secret you created and the key inside it, and the chart renders no Secret.
@@ -81,12 +81,13 @@ nodeSelector: {}
 tolerations: []
 affinity: {}
 
-# The image runs as nobody (65534) and writes nothing to disk.
+# The image runs as nobody (65534); only connectors mounts retained inbox data.
 podSecurityContext:
   runAsNonRoot: true
   runAsUser: 65534
   runAsGroup: 65534
   fsGroup: 65534
+  fsGroupChangePolicy: OnRootMismatch
   seccompProfile:
     type: RuntimeDefault
 securityContext:
@@ -95,11 +96,8 @@ securityContext:
   capabilities:
     drop: [ALL]
 
-# The probes every service gets, on its own port. /healthz answers once the
-# process is serving; /readyz once its database is reachable and its schema is
-# current, and for the connectors only while no source reports itself failed.
-# The startup probe gives the assertion worker time to seed entities, which it
-# does before it listens.
+# Probes read local initialization, durable control and last-known stage status.
+# Startup schema validation is separate; routine probes do not query Postgres.
 probes:
   startup:
     periodSeconds: 5
@@ -114,10 +112,8 @@ probes:
     timeoutSeconds: 5
     failureThreshold: 3
 
-# The four services. Replicas are docs/deploy.md's "Replicas and
-# serialization": one each is enough for a team. Each takes its own env,
-# secretEnv and existingSecrets on top of the shared ones, so a credential can
-# go only to the service that reads it.
+# Every role requires one replica. Recreate prevents overlapping pod generations.
+# Per-service env and credentials extend the shared values.
 connectors:
   # Keep at 1: two replicas of the same sources both poll them and both hold
   # their streams.
@@ -183,6 +179,16 @@ migrate:
   activeDeadlineSeconds: 600
   resources: {}
 
+# `hearsay reconfigure` as a pre-upgrade hook Job, for one upgrade that changes
+# the configuration. docs/deploy.md ("Changing configuration") has the steps:
+# all four Deployments are scaled to zero first, and the value is left out of
+# the next upgrade.
+reconfigure:
+  # The configuration the retained inbox is bound to, as a Kubernetes volume
+  # source, such as configMap: {name: hearsay-config-previous}. Empty renders no Job.
+  previousConfig: {}
+  activeDeadlineSeconds: 600
+
 # One Ingress routing what callers and sources need, and nothing else:
 # /hooks to the connectors, /v1, /mcp and /discord to the API. Health
 # endpoints are not routed.
@@ -199,3 +205,24 @@ ingress:
     # Required when TLS is enabled: an existing TLS Secret, or the one your
     # certificate controller (cert-manager, say) writes.
     secretName: ""
+
+# Private owner and all clients share this stable identity and existing Secret.
+# These settings are rendered explicitly and cannot be overridden through env.
+control:
+  deployment: ""
+  existingSecret: ""
+  key: HEARSAY_CONTROL_TOKEN
+
+# Durable local block storage, never emptyDir or a shared network filesystem.
+# The chart retains a created claim on uninstall. Existing claims must have a
+# matching retained lifecycle and contain only this deployment's inbox.
+inbox:
+  enabled: true
+  existingClaim: ""
+  size: 4Gi
+  storageClassName: ""
+  accessMode: ReadWriteOncePod
+  maxBytes: "1073741824"
+  maxPending: 100000
+  maxPayload: 1048576
+  outcomeRetention: 168h

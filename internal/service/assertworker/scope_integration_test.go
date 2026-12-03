@@ -28,7 +28,7 @@ func TestControlEventsUseTheirRootsTouches(t *testing.T) {
 			var once func() (int, error)
 			if kind == "command" {
 				control = c.comment(12, "u1", "/hearsay pin")
-				follower := assertworker.NewCommandFollower(c.pool, c.repo, 0, 0)
+				follower := assertworker.NewCommandFollower(c.pool, c.repo, 0)
 				once = func() (int, error) { return follower.Once(t.Context()) }
 			} else {
 				c.repo.Sources[0].Type = "discord"

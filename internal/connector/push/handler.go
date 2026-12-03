@@ -3,11 +3,14 @@ package push
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/kpenfound/hearsay/internal/connector"
 	"github.com/kpenfound/hearsay/internal/l0"
@@ -49,6 +52,12 @@ type Options[T any] struct {
 	Process      func(context.Context, string, T) (Result, error)
 	Observe      func(context.Context, string, T, Result, error)
 	Messages     Messages
+	// Queue accepts the original validated request instead of running Process.
+	Queue connector.Acceptance
+	// Source scopes receipt paths.
+	Source string
+	// Accepted observes a successful durable append without reading authoritative state.
+	Accepted func()
 }
 
 // Handler accepts one JSON object per POST, authenticating before reading the
@@ -71,7 +80,9 @@ func Handler[T any](opts Options[T]) http.Handler {
 		}
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
+		receiptPath := connector.HookPath(opts.Source) + "/receipts/"
+		lookup := opts.Queue != nil && r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, receiptPath)
+		if r.Method != http.MethodPost && !lookup {
 			http.Error(w, msg.Method, http.StatusMethodNotAllowed)
 			return
 		}
@@ -80,6 +91,10 @@ func Handler[T any](opts Options[T]) http.Handler {
 		if !valid || !ok {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="hearsay"`)
 			http.Error(w, msg.Unauthorized, http.StatusUnauthorized)
+			return
+		}
+		if lookup {
+			Lookup(w, r, opts.Queue, poster, strings.TrimPrefix(r.URL.Path, receiptPath))
 			return
 		}
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxRequest))
@@ -101,6 +116,25 @@ func Handler[T any](opts Options[T]) http.Handler {
 		}
 		if trimmed := bytes.TrimSpace(body); len(trimmed) == 0 || trimmed[0] != '{' {
 			http.Error(w, msg.One, http.StatusBadRequest)
+			return
+		}
+		if opts.Queue != nil {
+			key := r.Header.Get("Idempotency-Key")
+			if len(key) > 256 || strings.TrimSpace(key) != key {
+				http.Error(w, "invalid Idempotency-Key", http.StatusBadRequest)
+				return
+			}
+			if key == "" {
+				var random [24]byte
+				if _, err := rand.Read(random[:]); err != nil {
+					http.Error(w, "acceptance unavailable", http.StatusServiceUnavailable)
+					return
+				}
+				key = hex.EncodeToString(random[:])
+			}
+			if Enqueue(w, r, opts.Queue, opts.Source, poster, key, body) && opts.Accepted != nil {
+				opts.Accepted()
+			}
 			return
 		}
 		result, err := opts.Process(r.Context(), poster, req)

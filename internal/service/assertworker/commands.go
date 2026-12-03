@@ -14,6 +14,7 @@ import (
 	"github.com/kpenfound/hearsay/internal/config"
 	"github.com/kpenfound/hearsay/internal/connector"
 	"github.com/kpenfound/hearsay/internal/connector/github"
+	"github.com/kpenfound/hearsay/internal/control"
 	"github.com/kpenfound/hearsay/internal/l0"
 	"github.com/kpenfound/hearsay/internal/l1"
 	"github.com/kpenfound/hearsay/internal/l2"
@@ -58,28 +59,17 @@ type Replies map[string]Replier
 // misses nothing and a repeated enqueue collapses into the job already
 // pending. A read-only source takes no commands, and is passed over.
 type CommandFollower struct {
-	pool     *pgxpool.Pool
-	repo     config.Repo
-	interval time.Duration
-	batch    int
+	pool  *pgxpool.Pool
+	repo  config.Repo
+	batch int
 }
 
-// NewCommandFollower builds the feed reader. A zero interval or batch is the
-// default.
-func NewCommandFollower(pool *pgxpool.Pool, repo config.Repo, interval time.Duration, batch int) *CommandFollower {
-	if interval <= 0 {
-		interval = DefaultFollowInterval
-	}
+// NewCommandFollower builds the feed reader. A zero batch uses the default.
+func NewCommandFollower(pool *pgxpool.Pool, repo config.Repo, batch int) *CommandFollower {
 	if batch <= 0 {
 		batch = DefaultFollowBatch
 	}
-	return &CommandFollower{pool: pool, repo: repo, interval: interval, batch: l0.Limit(batch)}
-}
-
-// Run reads the feed until ctx is cancelled, and returns nil when it stops
-// that way. A read that fails is logged and retried at the next tick.
-func (f *CommandFollower) Run(ctx context.Context) error {
-	return follow(ctx, f.interval, f.batch, f.Once, "github commands")
+	return &CommandFollower{pool: pool, repo: repo, batch: l0.Limit(batch)}
 }
 
 // Once reads one batch of the feed, enqueues the commands in it, and returns
@@ -89,6 +79,9 @@ func (f *CommandFollower) Run(ctx context.Context) error {
 // was written. A command deleted before the follower read it is not in the
 // feed at all, and its tombstone finds nothing to undo.
 func (f *CommandFollower) Once(ctx context.Context) (int, error) {
+	if err := control.Check(ctx); err != nil {
+		return 0, err
+	}
 	from, err := l0.NewCursors(f.pool).Load(ctx, CommandConsumer)
 	if err != nil {
 		return 0, err
@@ -100,7 +93,7 @@ func (f *CommandFollower) Once(ctx context.Context) (int, error) {
 	if len(changes) == 0 {
 		return 0, nil
 	}
-	err = pgx.BeginFunc(ctx, f.pool, func(tx pgx.Tx) error {
+	err = queue.InJobTransaction(ctx, f.pool, func(tx pgx.Tx) error {
 		events, graph := l0.New(tx), l2.New(tx)
 		for _, change := range changes {
 			ev := change.Event
@@ -175,31 +168,6 @@ func commandScope(ctx context.Context, events *l0.Store, graph *l2.Store, repo c
 	return scopes[0], nil
 }
 
-func follow(ctx context.Context, interval time.Duration, batch int, once func(context.Context) (int, error), follower string) error {
-	log := telemetry.Logger(ctx)
-	tick := time.NewTicker(interval)
-	defer tick.Stop()
-	for {
-		for ctx.Err() == nil {
-			n, err := once(ctx)
-			if err != nil {
-				if ctx.Err() == nil {
-					log.ErrorContext(ctx, "following the change feed failed", "follower", follower, "error", err)
-				}
-				break
-			}
-			if n < batch {
-				break
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-tick.C:
-		}
-	}
-}
-
 type commandRecord struct {
 	Event, Source, Artifact string
 	Scope                   string
@@ -269,7 +237,7 @@ func (a *Asserter) runCommand(ctx context.Context, job queue.Job, ev connector.E
 		return nil
 	}
 	if !found {
-		err = pgx.BeginFunc(ctx, a.pool, func(tx pgx.Tx) error {
+		err = queue.InJobTransaction(ctx, a.pool, func(tx pgx.Tx) error {
 			rec = commandRecord{
 				Event: ev.ID, Source: ev.Source, Artifact: ev.Payload.Artifact, Scope: job.SerialKey, Repo: cmd.Repo, Issue: cmd.Issue,
 				Comment: cmd.Comment, CommentedAt: ev.Time,
@@ -482,7 +450,7 @@ func (a *Asserter) undoCommand(ctx context.Context, job queue.Job, tomb connecto
 		return err
 	}
 	if rec.UndoEvent == "" {
-		err = pgx.BeginFunc(ctx, a.pool, func(tx pgx.Tx) error {
+		err = queue.InJobTransaction(ctx, a.pool, func(tx pgx.Tx) error {
 			if rec, _, err = commandRun(ctx, tx, tomb.Source, tomb.Payload.Target, true); err != nil || rec.UndoEvent != "" {
 				return err
 			}
@@ -553,7 +521,10 @@ func (a *Asserter) answer(ctx context.Context, rec commandRecord) error {
 		if err != nil {
 			return err
 		}
-		if _, err := a.pool.Exec(ctx, `UPDATE github_command_replies SET reply = $2 WHERE event = $1`, rec.Event, id); err != nil {
+		if err := queue.InJobTransaction(ctx, a.pool, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `UPDATE github_command_replies SET reply = $2 WHERE event = $1`, rec.Event, id)
+			return err
+		}); err != nil {
 			return fmt.Errorf("recording the reply to %s: %w", rec.Event, err)
 		}
 		rec.Reply = id
@@ -568,7 +539,10 @@ func (a *Asserter) answer(ctx context.Context, rec commandRecord) error {
 	} else if err != nil {
 		return err
 	}
-	if _, err := a.pool.Exec(ctx, `UPDATE github_command_replies SET undo_revised = true WHERE event = $1`, rec.Event); err != nil {
+	if err := queue.InJobTransaction(ctx, a.pool, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE github_command_replies SET undo_revised = true WHERE event = $1`, rec.Event)
+		return err
+	}); err != nil {
 		return fmt.Errorf("recording the revised reply to %s: %w", rec.Event, err)
 	}
 	return nil

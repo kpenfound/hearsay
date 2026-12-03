@@ -20,13 +20,16 @@ import (
 )
 
 func TestAllMigratesTheDatabaseItIsPointedAt(t *testing.T) {
+	dataDir := t.TempDir()
+	t.Setenv("HEARSAY_CONTROL_TOKEN", "e2e-private-service-credential-32bytes")
+
 	dbtest.URL(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	stderr := &logtest.Buffer{}
 	done := make(chan error, 1)
 	go func() {
-		done <- run(ctx, []string{"all", "--listen", "127.0.0.1:0", "--api-listen", "127.0.0.1:0", "--distiller-listen", "127.0.0.1:0", "--assert-worker-listen", "127.0.0.1:0", "--log-format", "json"}, io.Discard, stderr)
+		done <- run(ctx, []string{"all", "--data-dir", dataDir, "--data-retained", "--deployment", "e2e", "--control-listen", "127.0.0.1:0", "--listen", "127.0.0.1:0", "--api-listen", "127.0.0.1:0", "--distiller-listen", "127.0.0.1:0", "--assert-worker-listen", "127.0.0.1:0", "--log-format", "json"}, io.Discard, stderr)
 	}()
 
 	started := func(out string) bool {
@@ -55,13 +58,15 @@ func TestAllMigratesTheDatabaseItIsPointedAt(t *testing.T) {
 }
 
 func TestConnectorsRunsAndStops(t *testing.T) {
+	dataDir := t.TempDir()
+	t.Setenv("HEARSAY_CONTROL_TOKEN", "e2e-private-service-credential-32bytes")
 	dbtest.URL(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	stderr := &logtest.Buffer{}
 	done := make(chan error, 1)
 	go func() {
-		done <- run(ctx, []string{"connectors", "--listen", "127.0.0.1:0", "--log-format", "json"}, io.Discard, stderr)
+		done <- run(ctx, []string{"connectors", "--data-dir", dataDir, "--data-retained", "--deployment", "e2e", "--control-listen", "127.0.0.1:0", "--listen", "127.0.0.1:0", "--log-format", "json"}, io.Discard, stderr)
 	}()
 
 	if !stderr.WaitFor(10*time.Second, func(out string) bool { return strings.Contains(out, "connectors started") }) {

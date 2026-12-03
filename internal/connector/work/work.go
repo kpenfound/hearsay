@@ -237,3 +237,6 @@ func (c *Connector) workSource() string {
 }
 
 func (c *Connector) lock(project string) func() { return c.shared.lock(c.workSource(), project) }
+
+// RequiresAuthority confines collection to admitted source work.
+func (c *Connector) RequiresAuthority() bool { return true }

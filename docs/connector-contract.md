@@ -505,8 +505,7 @@ An ACL re-sync is the case that makes the ordering rule load-bearing: the
 original and the re-emission are tied on `time`, and resolving that tie towards
 the original would keep `public` on a message in a channel that is now private.
 
-Two consequences worth stating plainly, because they are the cost of that
-choice:
+The runtime preserves these obligations:
 
 - **It is a bulk operation.** A container that changes visibility means
   re-emitting every artifact in it. That is what a re-sync is, and the runtime
@@ -519,17 +518,16 @@ choice:
   that a container stopped being public records the re-sync through its sink
   (`ResyncRequester`) before it answers the delivery, so an answered delivery is
   never a lost one. A delivery that never reached a running process, or failed,
-  is caught at startup: the runtime asks the connector (`Public`) about every
+  is caught during admitted exposure discovery: the runtime asks the connector (`Public`) about every
   container L0 still serves as public and owes a re-sync for each the source
   says is not. A container re-synced since its newest public artifact arrived is
   not asked about, because what that walk could not reach a second walk would
   not reach either.
-- **Until the re-emission lands, L0 holds the old ACL.** Ingest is eventually
-  consistent with the source's permissions, and it is more permissive than the
-  source in the window between the change and the re-sync. A source whose
-  permissions must be enforced at read time in real time is not served by ACL
-  inheritance at all; that is a read-path decision and belongs to access control,
-  not to a connector.
+- **Security admission fences affected reads immediately.** L0 may retain an
+  earlier ACL until admitted resync commits. `ResyncAdmission`, `AdmissionGuard`
+  and `ReplayGuard` let the authorization participant invalidate affected reads
+  and hold the fence through authoritative completion. A delayed resync never
+  authorizes serving content with revoked permissions.
 
 **A deletion at the source is a tombstone event**: a new event of kind
 `tombstone` whose `payload.target` is the artifact id it retracts. It uses the
@@ -633,6 +631,169 @@ removal tombstones targeting those artifacts; this lets the shared follower
 distinguish reaction removals from other tombstones. The gesture applies to the
 containing chat thread or burst document. A third chat source provides its
 own decoder and registry entry; the worker has no source-specific cases.
+
+### Durable asynchronous acceptance and replay
+
+An asynchronous ingestion acknowledgement is a local durable commit. It does
+not establish that L0 or its derived knowledge is current. Authentication,
+source permission, body validation and the ingest allowlist precede that commit;
+acceptance and authenticated receipt lookup perform no Postgres operations.
+Every shipped source uses this contract. HTTP producers return queued receipts;
+stream acknowledgements and runtime checkpoints follow durable acceptance.
+
+The shipped runtime assigns work as follows:
+
+| Source | Collection and local acceptance | Authoritative work admitted in a window |
+|---|---|---|
+| GitHub | Verify webhook signatures; normalize and queue allowlisted deliveries. REST backfill queues each event before its page cursor advances. Visibility deliveries record a local versioned resync obligation before answering. | Replay captured deliveries; discover exposed repositories; complete owed repository walks. |
+| Slack | Authenticate Socket Mode and configured workspace/channels. Acknowledge event envelopes only after all emissions and resync requests are durable. History and reply-page positions follow acceptance. | Discover exposed channels and walk current L0 artifacts for ACL resync, including channels the bot cannot read anymore. |
+| Discord | Authenticate Gateway and configured guild/channels. Advance the session sequence only after dispatch accepts all emissions. READY records local outage-recovery walks. REST history positions follow acceptance. | Discover exposed channels and perform durable resync walks. |
+| Drive | Authenticate notification channel tokens; notifications request the next source pass and carry no file state. | PollFrom, initial/recovery reconciliation, history backfill and their authoritative artifact/retraction reads. Persist the separate live cursor after confirmed emissions. |
+| Obsidian | Validate mounted root, folder selection and configured owner at construction. | Filesystem polling/backfill with authoritative document inventory, removals and changed permission versions. |
+| Tracker | Authenticate source bearer token; validate strict fields, source projects and supplied ACLs; queue the original request. Sender backfill uses the same POST contract. | Resolve a comment's inherited ticket ACL and deletion target; apply revisions/tombstones in the receipt transaction. |
+| Agent | Authenticate the real agent; check its container, on-behalf-of human and event fields; queue the original request. Sender backfill uses the same contract. | Replay the validated session event. |
+| Work and owner Work | Authenticate poster; validate attribution, request kind, configured references and field presence; queue the original request. Sender backfill uses the same contract. | Resolve project/workstream ACLs, record references, deletions and access propagation across both sources; reconcile unfinished propagation. |
+| Conversation | Authenticate allowed agent and configured human owner; queue the validated message. Sender history uses the same contract. | Serialize the artifact, choose its revision and enforce permanent deletion. |
+
+Tracker, Agent and Work accept `Idempotency-Key` with the same source/caller
+isolation as Conversation. Without a key each HTTP request has a fresh acceptance
+identity; retries that need the same receipt must supply the original key and
+bytes. GitHub uses `X-GitHub-Delivery`, with a normalized-payload hash when that
+header is absent. Their 202 body is
+`{"status":"queued","receipt":{"id":"<receipt>","sequence":1}}`, and
+`Location` names `/hooks/<source>/receipts/<receipt>`. Bearer sources authenticate
+receipt GETs with the posting credential. GitHub verifies the webhook HMAC over
+the GET body, normally empty. Receipt bodies expose `receipt`, `status`, `code`
+and `reference` only. Conversation retains its documented `event_id` spelling.
+Invalid bodies, credentials and configured-source permissions are refused before
+acceptance; capacity/storage refusal is 503. Database-dependent conflicts are
+receipt outcomes, not immediate authoritative reads during the POST.
+
+`LocalCursors` and `LocalResyncs` use the sole inbox owner's versioned state
+boundary, including when it is a private client in another process. Neither
+reads Postgres. A source has one runtime owner. A crash after event acceptance
+and before saving its cursor replays the page using stable event identities.
+Resync Save and Finish compare the generation read for the walk; a concurrent
+request keeps the new walk owed from its beginning. A completed generation's
+cursor or completion cannot overwrite a newer request.
+
+Drive, Obsidian and Work declare `AuthoritativeSource`. Their collection and
+backfill run through `Runtime.RunSources`, never an idle database poll. The
+service exposes this participant through `Deps.RunSources`. After the captured
+ingestion barrier, the coordinator explicitly admits that participant and must
+require a nil result before downstream work. The participant makes one bounded
+backfill call per source pass, uses the local cursors and performs authoritative
+exposure discovery and resync. Its generated events go through
+`ingress.AdmittedFactory`, which accepts locally and confirms shared receipt
+replay before returning to the source. These are emissions of admitted source
+work; unrelated incoming records above the captured cutoff remain queued. A
+failed source pass blocks downstream admission and retains its unfinished state.
+
+Visibility requests call `ResyncAdmission` before recording their local debt.
+`AdmissionGuard` and `ReplayGuard` also cover event/request acceptance and replay.
+Security participants use these hooks to invalidate or fence affected reads
+immediately; queued freshness never authorizes serving revoked content. Explicit
+chat commands use the synchronous command recorder and applier, without also
+queueing their command event.
+
+The shared interfaces in `internal/connector` are:
+
+```go
+type Acceptance interface {
+    Accept(ctx context.Context, caller, identity string, payload []byte) (inbox.Receipt, error)
+    Lookup(ctx context.Context, caller, receipt string) (inbox.Record, error)
+}
+
+type AcceptanceFactory func(source, kind string, validate func(string, []byte) error) Acceptance
+
+type QueuedPusher interface {
+    HandlerQueued(AcceptanceFactory) http.Handler
+}
+
+type QueuedControlPusher interface {
+    HandlerQueuedSink(AcceptanceFactory, Sink) http.Handler
+}
+
+type AcceptedReplayer interface {
+    ReplayAccepted(context.Context, Sink, string, []byte) (inbox.Outcome, error)
+}
+
+type AccessClaimer interface {
+    AccessModel() AccessModel
+    AcceptedAccess(caller string, raw []byte) ([]AccessClaim, error)
+}
+```
+
+#### Access claims
+
+A connector that accepts events between windows implements `AccessClaimer`. A
+claim names the source, container and artifact of each event replay will write,
+and the access list it will carry, either the list itself or the artifact whose
+current list it inherits. A request that replays into something other than its
+claim is a security bug: the runtime serves protected reads on the strength of
+it. Claim nothing when the list cannot be known before replay, and never for a
+tombstone, a deletion or a request owing a re-sync; those acceptances fence reads
+until a window has verified them. Requests of kind `ingest.event` are claimed by
+the runtime from the event itself.
+
+`AccessModel.Placed` promises that an artifact id names one container for ever.
+Without it the runtime compares artifacts one by one. `AccessModel.Domain` joins
+sources whose artifacts share identity or inherit each other's lists. A claim
+grants nothing; [the authorization contract](../internal/authorization/README.md#accept-events-that-change-no-access)
+defines what it is compared with and lists what each shipped source claims.
+
+`QueuedPusher` accompanies a source's `Pusher` interface. A durable runtime mounts
+its queued handler at `/hooks/<source id>` and its receipt paths beneath it.
+`QueuedControlPusher` also receives the local control gate for durable resync
+requests before acknowledgement.
+`internal/connector/ingress.Factory` binds an inbox backend and a database-free
+admission guard to each source validator. A validator receives an authenticated
+caller identity from trusted connector code and rejects unauthorized or invalid
+payloads immediately. `ingress.Events` validates normalized events against the
+source, declared kinds, allowlist and a supplied caller authorization function.
+It refuses denied containers before durable acceptance. Source-specific
+checkpoint state machines remain with their runtime.
+
+Acceptance kinds use the `ingest.` prefix. The stored envelope binds the payload
+to its source and authenticated caller; receipt and idempotency identity are
+scoped to both and the payload kind. An uncertain transport result is retried
+with the same identity and payload bytes. A changed payload under that identity
+is refused. New logical deliveries use new identities, even when their content
+matches an earlier revision. Source cursors advance only after every covered
+record is durably accepted; `inbox.Backend.Accept` can commit records and local
+checkpoint changes atomically. A queued result does not authorize a checkpoint
+to skip work that failed acceptance.
+
+Receipts distinguish `pending`, `retryable`, `committed` and `terminal`.
+`committed` carries the eventual `stored` or `unchanged` result and event id;
+`terminal` carries a permitted deterministic refusal such as `deleted` or a
+fixed event identity's `rewrite`. Transient and unknown errors remain retryable.
+HTTP lookup exposes safe receipt/outcome fields only, never the accepted record
+payload. Unknown, expired and foreign receipts receive the same not-found
+answer. Resolved receipts follow configured inbox outcome retention; unresolved
+records never expire. Expiry is not evidence that ingestion succeeded, and an
+expired acceptance identity cannot silently create another delivery.
+
+The coordinator captures one durable sequence cutoff and calls
+`ingress.Drainer.DrainThrough(ctx, cutoff, fence)`. One admitted drainer processes
+captured ingestion in sequence order, stopping at the first unresolved record;
+records above the cutoff await another window. Its result counts committed and
+valid-terminal work in the pass and all unresolved captured ingestion. Downstream
+admission requires both a nil error and `result.Complete()`, which requires a
+verified barrier check. A default result, retryable status or failed page read
+cannot open the barrier. Non-ingestion inbox kinds have separate participants.
+
+`ingress.PostgresWriter` records a receipt ledger in the same transaction as L0
+and any source-specific `queue.Enqueue` effects. Source replay handlers receive
+that transaction; conversation uses its artifact serializer within it. The
+local committed/terminal outcome is recorded only after confirmed Postgres
+commit. Recovery after commit and before local acknowledgement reads the
+ledger's original outcome and skips the mutation, preserving event identity,
+revision history, tombstones and job effects. Unknown commit results stay
+unresolved until that recovery determines the result. Admission and replay guard
+hooks let security owners fence mutations through the relevant commits; ordinary
+content queueing does not defer a visibility reduction's safety obligations.
+Synchronous commands and explicit mutations retain their own synchronous rules.
 
 ```go
 type Factory func(ctx context.Context, src SourceConfig) (Connector, error)
@@ -748,7 +909,7 @@ live source still needs `Backfiller` to get its history.
   walk starts it again. A connector asks for one by type-asserting its sink to
   `ResyncRequester` and calling `RequestResync(ctx, container)`, which returns
   once the record is written and fails when the runtime has nowhere to keep it.
-  **`Public`** is a network call the runtime makes at startup, never on the
+  **`Public`** is a network call the runtime makes during admitted exposure discovery, never on the
   health path.
 - **`Health`** returns `ok`, `degraded` or `failed` with a detail line and the
   time of the last event. It must not make a network call, and its detail carries
@@ -1001,7 +1162,7 @@ Discord is also a `Backfiller` and `Resyncer`. It walks parent messages and
 active and archived threads through REST using a stored page cursor. A fresh
 Gateway READY requests a durable walk for missed messages after an outage;
 `CHANNEL_UPDATE` requests one when the channel's public visibility changes.
-The runtime's startup `Public` check catches a private change made while the
+The runtime's admitted `Public` check catches a private change made while the
 process was down. REST message lists expose only messages that still exist;
 they expose edited current revisions but no historical edit versions or
 deletion tombstones.
@@ -1083,7 +1244,7 @@ History backfill reads one cursor-paginated `conversations.history` or
 `conversations.replies` page per call. The runtime persists the position,
 including pending thread roots. A Slack 429 records `Retry-After` before the
 runtime retries. Channel archive and visibility events request a durable
-re-sync before their envelope is acknowledged; at startup the runtime also
+re-sync before their envelope is acknowledged; during admitted work the runtime also
 checks previously public containers. Re-sync reads current L0 artifacts,
 which remains possible when Slack no longer lets the bot read the channel,
 and emits new revisions under the restricted group ACL.
@@ -1234,11 +1395,12 @@ the same session and scope that precedes the action. Its
 next action event id. An action without an earlier bundle in that scope remains
 in the trace without an attribution.
 
-The responses are 202 with `{"id": "<event id>"}` for an event written or
-already held, 400 for a request that is not a valid event, 401 for a missing
+The responses are 202 with queued status and a receipt after durable local
+acceptance, 400 for a request that is not a valid event, 401 for a missing
 token or one that is not an agent's, 403 for a body naming another agent, a
 person who is not a configured human, or an agent the source does not allow,
-and 409 for a rewritten key. The requests of one session, one per kind:
+and 409 for an acceptance identity reused with different bytes. A rewritten
+event key is a terminal receipt outcome. The requests of one session, one per kind:
 
 ```http
 POST /hooks/agent-sessions
@@ -1363,7 +1525,7 @@ with that revision's container, time and access list. The tombstone is named
 after the revision, as Drive's are, so posting a deletion twice produces the
 same tombstone. Deleting a ticket that came back after a deletion produces a
 new tombstone. Deleting something Hearsay does not hold, or holds no longer,
-emits nothing and is answered 204. Deleting a ticket leaves its comments in L0.
+emits nothing and resolves its receipt as unchanged. Deleting a ticket leaves its comments in L0.
 They are no longer part of any document, because a document is built from its
 root. A sender that wants them gone deletes them too.
 
@@ -1373,24 +1535,26 @@ source. With `settings.ticket_acl: true`, a ticket may carry its own `acl`,
 which replaces its project's list. The list is validated as config's is:
 non-empty, and every `group` or `identity` names someone. A comment then
 carries its ticket's current list, read from L0. A comment on a ticket Hearsay
-does not hold is refused with 409, so under `ticket_acl` a sender posts a
-ticket before its comments. Without `ticket_acl`, a ticket that carries an
+does not hold resolves as a terminal refusal during replay, so under
+`ticket_acl` a sender queues a ticket before its comments. Without `ticket_acl`, a ticket that carries an
 `acl` is refused, and comments may arrive in any order. When a ticket's list
 changes, its comments keep the list they were posted with until they are
 posted again.
 
 The responses are:
 
-- 202 with `{"id": "<event id>"}` for an event that was written or was
-  already held.
-- 204 for a deletion of something Hearsay does not hold.
+- 202 with queued status and a receipt after durable local acceptance.
 - 400 for a request that is not a valid ticket or comment. The body says what
   is wrong.
 - 401 for a missing or wrong token.
 - 403 for a project that is not one of the source's containers.
-- 405 for anything but POST.
-- 409 for a comment on an unheld ticket under `ticket_acl`.
+- 405 for unsupported methods; authenticated GET retrieves a receipt.
+- 409 for an acceptance identity reused with different request bytes.
 - 413 for a body over 4 MiB.
+- 503 for unavailable local acceptance; retry the same identity and bytes.
+
+A comment on an unheld ticket under `ticket_acl` resolves as a terminal refusal.
+Successful replay reports stored or unchanged through the receipt.
 
 Unknown fields are refused, so a misspelt field is not dropped silently. A
 field that does not apply to the request's `kind` is refused too. `state` is
@@ -1585,8 +1749,8 @@ their touches. An update supplies neither field.
 revision. `updated_at`, also RFC 3339, defaults to `created_at` and cannot
 precede it; it becomes `payload.revision.edited_at`. Like the tracker, the
 revision is the first 16 hex digits of SHA-256 over kind, times, payload and
-access list. An identical repost returns the same event id and writes
-nothing. A stale revision does not displace a newer current revision.
+access list. An identical repost resolves to the same event id during replay
+and writes nothing. A stale revision does not displace a newer current revision.
 
 Without `author`, the author is the authenticated poster, an `agent` identity
 in this source. Only a poster in `attributors` may give `author`, which must
@@ -1597,18 +1761,18 @@ participant with role `agent`.
 A project with repos carries one canonical `containers` ACL entry over those
 repositories. A project without repos carries identity entries for its poster
 and author only. Children copy the project's current ACL through the sink's
-`ArtifactReader`, reading only this source. A child cannot be posted until its
-project is held; an update on a workstream also requires that workstream.
+`ArtifactReader`, reading only this source. Replay requires a child's project
+to be held; an update on a workstream also requires that workstream. Senders
+queue parents before their children.
 
 Every non-deletion project post, including an identical repost, reconciles
-all current children to the project's current list before answering 202.
+all current children to the project's current list before its receipt commits.
 Only children whose list differs are re-emitted. Their content and original
 `time` stay the same. If an ACL revision would deduplicate to an older event,
 its permission revision advances `edited_at` by one nanosecond above the
-current child revision, so the new access list becomes current. Failure is
-answered with an error, and a retry or the runtime's immediate startup poll
-finishes the walk by comparing current lists. Subsequent polls retry failed
-startup reconciliation. Posts and reconciliation share a project lock. Run
+current child revision, so the new access list becomes current. Replay failures
+leave the receipt unresolved. A retry or admitted reconciliation finishes the
+walk by comparing current lists. Posts and reconciliation share a project lock. Run
 one connectors process per source; several replicas would require a shared
 lock.
 
@@ -1616,19 +1780,23 @@ A deletion carries only the artifact's ids and `deleted: true`. The shared
 push tombstone reads the current revision and carries its container, time and
 ACL, with `target` naming the retracted artifact. Deleting a project or
 workstream leaves children in L0; delete each child separately to retract it.
-A deletion of an artifact not held writes nothing and returns 204.
+A deletion of an artifact not held writes nothing and resolves as unchanged.
 
 | Status | When |
 |---|---|
-| 202 `{"id":"<event id>"}` | Written or already held; a project's live children all carry its current ACL |
-| 204 | Deletion of something not held |
+| 202 with queued status and receipt | Request accepted durably; authoritative work awaits replay |
 | 400 | Invalid request, with the reason in the body |
 | 401 | Missing or unknown bearer token |
 | 403 | Poster excluded by `posters`, untrusted attribution, or author not a configured human or agent |
-| 405 | Any method but POST |
-| 409 | Rewritten revision key, missing project, an update's missing workstream, or (for documents and decisions) an unheld superseded decision or an id already held elsewhere in the project; see [below](#documents-and-decisions-on-the-work-source) |
+| 405 | Unsupported method; authenticated GET retrieves a receipt |
+| 409 | Acceptance identity reused for different request bytes |
 | 413 | Body over 4 MiB |
-| 500 | Ingestion or propagation could not finish; retry the request |
+| 503 | Local acceptance unavailable; retry the same identity and bytes |
+
+Missing parents, conflicting record ids and rewritten revisions resolve as
+terminal refusals during replay. Successful project replay confirms propagation
+to its live children before its receipt commits. Transient ingestion or
+propagation failures leave a retryable receipt.
 
 A project, its workstream, an update on that workstream, and a project deletion:
 
@@ -1859,12 +2027,12 @@ one held. This needs both sources in one connectors process.
 
 **The owner source.** A second `work` source whose `owner_of` setting names
 the first is its *owner source*. It holds only documents and decisions: it
-answers 400 to `project`, `workstream` and `update` (and their deletions), and
-409 to a document or decision whose project, or workstream, the named work
-source does not hold. Its records are in the project's container and carry the
-project's access list, which every project post that adds, removes or replaces
-`repos` brings them to before it answers 202, and the startup and periodic
-reconciliation completes. `payload.native.work_source` names the work source,
+answers 400 to `project`, `workstream` and `update` (and their deletions).
+A document or decision whose project, or workstream, the named work source does
+not hold resolves as a terminal refusal during replay. Its records are in the project's container and carry the
+project's access list. Replay of a project post that changes `repos` completes
+propagation before its receipt commits; admitted reconciliation repairs
+unfinished work. `payload.native.work_source` names the work source,
 whichever of the two the record arrived on. The source a record arrives on is
 its evidence's source, so a policy ranks or ratifies the owner source apart from
 the work source ([configuration](config.md#authority-by-source)).
@@ -1873,12 +2041,14 @@ event's source.
 
 | Status | When |
 |---|---|
-| 202 `{"id":"<event id>"}` | Written or already held; for a project, all its records on both sources carry its current ACL |
-| 204 | Deletion of a record not held |
+| 202 with queued status and receipt | Request accepted durably; authoritative work awaits replay |
 | 400 | Invalid request: missing `outcome`, a missing or unknown `decider`, an unknown field or one that does not belong to the kind, self-supersession, a project, workstream or update sent to an owner source |
 | 401, 403, 405, 413 | As for the other kinds |
-| 409 | Missing project or workstream; an unheld `supersedes`; a cycle; a document or decision id already held elsewhere in the project (the body says where) |
-| 500 | Ingestion or propagation failed; retry |
+| 409 | Acceptance identity reused for different request bytes |
+| 503 | Local acceptance unavailable; retry the same identity and request |
+
+Missing parents/references, cycles and conflicting record ids resolve as terminal
+refusals during replay. Propagation failures remain retryable receipt outcomes.
 
 A document, and a decision that supersedes an earlier one and links the
 document:
@@ -2025,49 +2195,76 @@ absent otherwise.
 
 **Revisions.** Each post is a revision of its artifact whose token is a hash of
 the words, `time`, the mark, the author, the ACL and the revision it follows.
-Posting the artifact's current content again writes nothing and answers the
-current revision's id. Changed text, or any other change to the content, is a
+Replaying the artifact's current content again writes nothing and records the
+current revision's id in its committed receipt. Changed text, or any other change to the content, is a
 new revision that becomes the current one, and is never a conflict: voice mode
 rewrites a rendering after the turn, and the last post is the one L0 serves.
 Words that come back after another revision are a new revision, not the first
-one over again. This is why the source is not the agent session source, which is
-not distilled and answers 409 to a rewritten key.
+one over again. Agent session events are not distilled; rewriting their fixed
+event identity resolves as a terminal rewrite refusal during replay.
 Every write goes through one function in the connector, which is where a refusal
 to take a message back belongs.
 
 **Deleted messages stay deleted.** The owner of the source can delete messages
 with the API's `delete` call (docs/design.md, [The `delete` call](design.md#the-delete-call)),
 which redacts every revision of each message named and records one deletion. A
-message so deleted is closed to the source: a post of it, with the same text or
-changed text, writes nothing and is answered `410` with `{"code": "deleted",
-"status": "deleted"}`. The artifact is the message, so only that message is
+message so deleted is closed to the source: replay of a queued post, with the
+same text or changed text, writes nothing and resolves its receipt as
+`{"status": "terminal", "code": "deleted"}`. The artifact is the message, so only that message is
 closed; the other role of the exchange and every other exchange are not. This is
 the one place the contract departs from admitting a new revision after an
-operator deletion, and it holds for a post that overlaps the deletion: the
+operator deletion, and it holds for replay that overlaps the deletion: the
 source's sink serializes each artifact's write with its deletion, so the
-deleted-check and the write are one step under one lock. A post that gets the
+deleted-check and the write are one step under one lock. A replay that gets the
 artifact first is redacted by the deletion that follows it, and one that gets it
 second finds it deleted, so once both have finished no readable revision of the
 artifact exists. The check is on the artifact's deleted rows, which keep their
 ids, times and kinds, so it holds however many revisions were posted. The agent
 session source and every other source are not closed this way.
 
-**Responses.** Each refusal has a JSON body `{"error": "...", "code": "..."}`
-and writes nothing.
+**Responses.** Valid posts return `202` only after the local durable inbox
+commit, with `{"status":"queued","receipt":{"id":"<receipt>","sequence":1}}`
+and a `Location: /hooks/<source id>/receipts/<receipt>` header. No Postgres
+operation is performed on acceptance. The eventual event id depends on replay
+order and is supplied by the receipt after the ingestion window.
 
-| Status | Body | When |
+An optional `Idempotency-Key` is 1 to 256 bytes without surrounding whitespace.
+Retries after an uncertain response reuse the key and request. The same source,
+agent and key with the same normalized request returns the same receipt;
+different content is `409 identity_conflict`. Without a key each request is a
+new delivery. Times are normalized to UTC microseconds before acceptance.
+
+Each refusal has a JSON body `{"error":"...","code":"..."}` and accepts no
+work.
+
+| Status | Code | When |
 |---|---|---|
-| 202 | `{"event_id": "<id>", "status": "stored"}` | a new message, or a new revision, was written |
-| 202 | `{"event_id": "<id>", "status": "unchanged"}` | the current revision already says this; nothing was written |
-| 400 | `code: invalid_request` | a malformed body, an unknown field, a missing or invalid field, `interrupted` on `assistant` |
-| 401 | `code: unauthorized` | no bearer token, or one that is not an agent's |
-| 403 | `code: forbidden` | an agent the source does not allow, or an `owner` other than the configured one |
-| 405 | `code: method_not_allowed` | anything but POST |
-| 410 | `{"code": "deleted", "status": "deleted"}` | the message was deleted through the owner deletion call, which closes the source against it; nothing is written, whether the text is the same or changed |
-| 413 | `code: too_large` | the body exceeds the push limit |
+| 400 | `invalid_request` | malformed body, unknown field, invalid or missing field, invalid idempotency key |
+| 401 | `unauthorized` | no bearer token, or one that is not an agent's |
+| 403 | `forbidden` | agent not allowed by the source, or another owner |
+| 405 | `method_not_allowed` | method other than POST or receipt GET |
+| 409 | `identity_conflict` | acceptance identity already holds different content |
+| 410 | `expired` | acceptance identity has passed resolved-outcome retention |
+| 413 | `too_large` | body exceeds the push limit |
+| 503 | `internal` | durable storage is unavailable or refuses capacity |
 
-Authentication and the agent's permission are decided before the body is read,
-so a disallowed agent is refused 403 whatever it sent.
+`GET /hooks/<source id>/receipts/<receipt>` requires the same allowed agent's
+bearer token. Another agent's or source's receipt is indistinguishable from an
+unknown or expired receipt (`404 not_found`). Authentication and the source's
+agent permission precede both request bodies and receipt lookup.
+
+| Receipt status | Code | Meaning |
+|---|---|---|
+| `pending` | absent | durable acceptance awaiting replay |
+| `retryable` | `replay_failed` | unresolved ingestion failure; the barrier stays closed |
+| `committed` | `stored` | message or revision committed; `event_id` names it |
+| `committed` | `unchanged` | current revision already says this; `event_id` names it |
+| `terminal` | `deleted` | permanently closed message; no revision written |
+
+Lookup returns `200` with `receipt`, `status`, optional `code` and optional
+`event_id`; it performs no Postgres operation and includes no accepted text.
+Pending and retryable receipts never expire; resolved receipts follow the
+configured outcome retention. An expired receipt is not evidence of success.
 
 The owner's words and the answer of one exchange:
 
@@ -2092,8 +2289,9 @@ An interrupted exchange, the owner's words alone:
  "time": "2026-11-02T09:05:00Z", "text": "And for the retry policy, I think we should"}
 ```
 
-The first is answered `202 {"event_id": "evt:kern:c-1/x-1:owner@3f1c0a9d52b7e418", "status": "stored"}`
-and stored as:
+The first is answered `202 {"status":"queued","receipt":{"id":"<receipt>","sequence":1}}`.
+After its ingestion window, receipt lookup reports `committed`, code `stored`,
+and event id `evt:kern:c-1/x-1:owner@3f1c0a9d52b7e418`. The stored event is:
 
 ```json
 {
@@ -2131,3 +2329,39 @@ breaking change, called out in the pull request description, not a quiet edit
 here. Adding an optional payload
 field or a core kind is additive and needs only this document and the code
 updated together, in the same commit.
+
+## Security admission and completion
+
+The shipped runtime applies trusted local authorization guards to shared source
+acceptance, receipt replay and `Gate.RequestResync`. Authenticate, validate and
+check allowlists before invoking them. An accepted change with unproven source
+access fences serving before acknowledgement; tombstones and deletion requests
+retain deletion fences for their cleanup lifecycle. An event that
+[claims](#access-claims) access already verified for its container and artifact
+changes none and is accepted without a fence. A pending deletion does not refuse
+acceptance: the append applies nothing, and its replay waits for the admitted window
+and obeys the source's deletion rules. GitHub privatization
+establishes the container resync fence before its queued receipt. Stream resync
+requests and admitted exposure reconciliation use that same gate.
+
+Replay holds its mutation reservation through the actual Postgres transaction
+and durable receipt outcome. A failed or uncertain attempt cannot establish
+completion. Retrying the same receipt through the transactional replay writer
+preserves its receipt-lock exclusion and immutable outcome. Retained pending
+security records and owed resyncs are fenced before serving initialization.
+
+A resync records source completion only after all emissions have confirmed commits
+and its exact durable obligation is no longer owed. Resolved ingestion receipts
+and settled resyncs retain their serving fences until authoritative reconciliation
+proves safe ACLs for every affected derived serving path. Capture their exact
+security tokens durably before that derived work. A callback return, completed
+stage, content generation, timer or broadcast cannot clear a fence. The trusted safety and
+completion interfaces are described in
+[the authorization contract](../internal/authorization/README.md). Deletion
+payload cleanup and source-specific tombstones retain their source rules.
+
+Retained owner storage and private client connectivity are part of the deployment
+contract. A source checkpoint and its accepted work must recover together; a blank
+replacement inbox cannot establish acceptance or resync completion. Operators
+must stop all participants before incompatible protocol replacement and preserve
+pending receipts during drain/rollback. See [deployment and recovery](deploy.md#storage-and-recovery).

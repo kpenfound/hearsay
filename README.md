@@ -20,6 +20,8 @@ and the assertion worker decide from Jev's typed judgments, and require it.
   source connector emits, and the interface it implements.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — how to build, test and run it.
 - [docs/deploy.md](docs/deploy.md) — how to deploy it with Docker Compose or Helm.
+- [docs/quiet-postgres.md](docs/quiet-postgres.md) — how to measure when it uses
+  Postgres, and whether a Neon compute suspends in between.
 
 ## Architecture
 
@@ -29,6 +31,13 @@ are structured lookups; search can embed its query when an embedding adapter is
 available. The shipped provider catalogue has no embedding adapter, so search
 currently uses full text alone.
 [docs/design.md](docs/design.md) has the full picture.
+
+Accepted ingestion and required read audits first commit to a retained inbox owned
+by connectors. One coordinator processes a fixed cutoff each UTC quarter-hour;
+Postgres stays authoritative for knowledge. Bounded read/watch projections publish
+with completed windows. Deployed clients use a private boundary and never open
+the embedded store. See [deployment and recovery](docs/deploy.md) for retained
+storage, freshness, maintenance and rollback requirements.
 
 ```mermaid
 flowchart LR
@@ -89,12 +98,13 @@ For a new team setting up GitHub, Discord and Drive, start with the
 
 ```sh
 dagger check           # lint, tests and the image: every gate, in parallel
-dagger up              # Postgres plus all four services
+dagger api call hearsay dev -o ./dist/dev  # build the retained development bundle
 dagger api call hearsay qa --script 'hearsay version'   # try a change in the shipped image
 ```
 
 [Dagger](https://dagger.io) needs a container runtime; tests run only inside it.
-[CONTRIBUTING.md](CONTRIBUTING.md) has the checks and the commands.
+[CONTRIBUTING.md](CONTRIBUTING.md#retained-development-stack) has development
+initialization, credentials, startup and retained-storage commands.
 
 To run it for a team, [docs/deploy.md](docs/deploy.md) deploys the published
 image with [Docker Compose](docs/deploy.md#first-deployment): Postgres, the

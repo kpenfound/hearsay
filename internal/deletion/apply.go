@@ -15,11 +15,11 @@ import (
 
 	"github.com/kpenfound/hearsay/internal/config"
 	"github.com/kpenfound/hearsay/internal/connector/conversation"
+	"github.com/kpenfound/hearsay/internal/db"
 	"github.com/kpenfound/hearsay/internal/l0"
 	"github.com/kpenfound/hearsay/internal/l2"
 	"github.com/kpenfound/hearsay/internal/principal"
 	"github.com/kpenfound/hearsay/internal/queue"
-	"github.com/kpenfound/hearsay/internal/service/distiller"
 )
 
 // Applied is what [Apply] did.
@@ -97,11 +97,11 @@ type Request struct {
 	// Guard is called inside the transaction with what the selectors walked
 	// to, before anything is written. An error stops the deletion and is
 	// returned as it is; nothing has been written.
-	Guard func(ctx context.Context, tx pgx.Tx, p Preview) error
+	Guard func(ctx context.Context, tx pgx.Tx, p Preview) error `json:"-"`
 	// After is called inside the transaction after each [StepWalked],
 	// [StepRecorded] and [StepEnqueued]. An error rolls the whole deletion
 	// back, and is how a test fails it part-way.
-	After func(step string) error
+	After func(step string) error `json:"-"`
 }
 
 func (r Request) step(name string) error {
@@ -160,6 +160,16 @@ func ApplyRequest(ctx context.Context, pool *pgxpool.Pool, repo config.Repo, req
 		return Applied{}, fmt.Errorf("starting deletion %s: %w", id, err)
 	}
 	defer conn.Release()
+	tx, err := db.BeginOn(ctx, conn, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return Applied{}, fmt.Errorf("starting deletion %s: %w", id, err)
+	}
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = tx.Rollback(cleanup)
+	}()
+
 	held, err := conversationArtifacts(ctx, conn, repo, req.Selectors)
 	if err != nil {
 		return Applied{}, fmt.Errorf("starting deletion %s: %w", id, err)
@@ -174,13 +184,8 @@ func ApplyRequest(ctx context.Context, pool *pgxpool.Pool, repo config.Repo, req
 		return Applied{}, fmt.Errorf("starting deletion %s: %w", id, err)
 	}
 	defer unhold()
-	tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
-	if err != nil {
-		return Applied{}, fmt.Errorf("starting deletion %s: %w", id, err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
 
-	if _, err := tx.Exec(ctx, `LOCK TABLE judgment_input_guard IN ROW EXCLUSIVE MODE`); err != nil {
+	if _, err := tx.Exec(ctx, `LOCK TABLE judgment_input_guard IN SHARE ROW EXCLUSIVE MODE`); err != nil {
 		return Applied{}, fmt.Errorf("holding judgment evidence for deletion: %w", err)
 	}
 
@@ -216,10 +221,10 @@ func ApplyRequest(ctx context.Context, pool *pgxpool.Pool, repo config.Repo, req
 		return Applied{}, err
 	}
 	for _, doc := range p.Documents {
-		if _, err := queue.Enqueue(ctx, tx, queue.Request{Kind: distiller.JobKind(), TargetID: doc}); err != nil {
+		if _, err := queue.Enqueue(ctx, tx, queue.Request{Kind: queue.Kind{Name: "distill"}, TargetID: doc}); err != nil {
 			return Applied{}, fmt.Errorf("enqueueing the re-distillation of %s: %w", doc, err)
 		}
-		if _, err := queue.Expedite(ctx, tx, distiller.JobKind(), doc); err != nil {
+		if _, err := queue.Expedite(ctx, tx, queue.Kind{Name: "distill"}, doc); err != nil {
 			return Applied{}, fmt.Errorf("expediting the re-distillation of %s: %w", doc, err)
 		}
 		if err := req.step(StepEnqueued); err != nil {

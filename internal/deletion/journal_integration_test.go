@@ -112,7 +112,7 @@ func testJournalDeletion(t *testing.T, topology string) {
 		defer ticker.Stop()
 		waiting := false
 		for !waiting {
-			if err = pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_locks WHERE relation='judgment_input_guard'::regclass AND mode='RowExclusiveLock' AND NOT granted)`).Scan(&waiting); err != nil {
+			if err = pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_locks WHERE relation='judgment_input_guard'::regclass AND mode='ShareRowExclusiveLock' AND NOT granted)`).Scan(&waiting); err != nil {
 				t.Fatal(err)
 			}
 			if !waiting {

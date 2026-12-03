@@ -12,6 +12,9 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/kpenfound/hearsay/internal/control"
+	"github.com/kpenfound/hearsay/internal/db"
 )
 
 // Querier is what [Enqueue] and [Expedite] run on: a pgx pool, or — the point of the
@@ -28,7 +31,7 @@ var (
 )
 
 const jobColumns = `id, target_id, serial_key, priority, state, attempt,
-	trace_context, enqueued_at, run_after, started_at, finished_at, last_error`
+	trace_context, enqueued_at, run_after, started_at, finished_at, last_error, lease_expires_at`
 
 const enqueueSQL = `
 WITH inserted AS (
@@ -63,6 +66,15 @@ SELECT stored.id FROM stored, LATERAL (SELECT pg_notify($7, '')) AS announced`
 func Enqueue(ctx context.Context, q Querier, req Request) (Enqueued, error) {
 	if err := req.Validate(); err != nil {
 		return Enqueued{}, err
+	}
+	if pool, ok := q.(*pgxpool.Pool); ok && control.Admitted(ctx) {
+		var result Enqueued
+		err := db.InTransaction(ctx, pool, func(tx pgx.Tx) error {
+			var err error
+			result, err = Enqueue(ctx, tx, req)
+			return err
+		})
+		return result, err
 	}
 	trace, err := json.Marshal(traceOf(req.TraceContext))
 	if err != nil {
@@ -112,6 +124,15 @@ func Expedite(ctx context.Context, q Querier, kind Kind, target string) (bool, e
 	if target == "" {
 		return false, fmt.Errorf("%w: a %s job has no target id", ErrInvalidJob, kind.Name)
 	}
+	if pool, ok := q.(*pgxpool.Pool); ok && control.Admitted(ctx) {
+		var expedited bool
+		err := db.InTransaction(ctx, pool, func(tx pgx.Tx) error {
+			var err error
+			expedited, err = Expedite(ctx, tx, kind, target)
+			return err
+		})
+		return expedited, err
+	}
 	var id int64
 	err := q.QueryRow(ctx, expediteSQL, kind.Name, target, kind.Channel()).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -160,7 +181,7 @@ func New(pool *pgxpool.Pool, cfg Config) (*Client, error) {
 // expedite work it is waiting for in another queue.
 func (c *Client) Expedite(ctx context.Context, kind Kind, target string) (bool, error) {
 	var expedited bool
-	err := pgx.BeginFunc(ctx, c.pool, func(tx pgx.Tx) error {
+	err := db.InTransaction(ctx, c.pool, func(tx pgx.Tx) error {
 		var err error
 		expedited, err = Expedite(ctx, tx, kind, target)
 		return err
@@ -210,11 +231,15 @@ func (c *Client) Claim(ctx context.Context) ([]Job, error) {
 	if c.cfg.Kind.Serialized {
 		return c.claimSerialized(ctx)
 	}
-	rows, err := c.pool.Query(ctx, claimSQL, c.cfg.Kind.Name, c.cfg.Concurrency, c.cfg.Lease.Seconds())
-	if err != nil {
-		return nil, fmt.Errorf("claiming %s jobs: %w", c.cfg.Kind.Name, err)
-	}
-	jobs, err := c.scanJobs(rows)
+	var jobs []Job
+	err := c.write(ctx, func(q writeQuerier) error {
+		rows, err := q.Query(ctx, claimSQL, c.cfg.Kind.Name, c.cfg.Concurrency, c.cfg.Lease.Seconds())
+		if err != nil {
+			return err
+		}
+		jobs, err = c.scanJobs(rows)
+		return err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("claiming %s jobs: %w", c.cfg.Kind.Name, err)
 	}
@@ -225,7 +250,7 @@ func (c *Client) claimSerialized(ctx context.Context) ([]Job, error) {
 	fail := func(err error) error {
 		return fmt.Errorf("claiming a %s job: %w", c.cfg.Kind.Name, err)
 	}
-	tx, err := c.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	tx, err := db.Begin(ctx, c.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return nil, fail(err)
 	}
@@ -262,7 +287,7 @@ SELECT id FROM completed, LATERAL (SELECT pg_notify('hearsay_job_' || completed.
 // case nothing was written.
 func (c *Client) Complete(ctx context.Context, job Job) (bool, error) {
 	var id int64
-	err := c.pool.QueryRow(ctx, completeSQL, job.ID, job.Attempt).Scan(&id)
+	err := c.write(ctx, func(q writeQuerier) error { return q.QueryRow(ctx, completeSQL, job.ID, job.Attempt).Scan(&id) })
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
@@ -335,8 +360,10 @@ func (c *Client) Fail(ctx context.Context, job Job, cause error) (State, Retry, 
 	var state State
 	var runAfter time.Time
 	err := onPendingConflict(func() error {
-		return c.pool.QueryRow(ctx, failSQL, job.ID, job.Attempt, spent, wait.Seconds(), errorText(cause)).
-			Scan(&state, &runAfter)
+		return c.write(ctx, func(q writeQuerier) error {
+			return q.QueryRow(ctx, failSQL, job.ID, job.Attempt, spent, wait.Seconds(), errorText(cause)).
+				Scan(&state, &runAfter)
+		})
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", Retry{}, nil
@@ -370,7 +397,9 @@ RETURNING id`
 // the worker's signal to stop working on it.
 func (c *Client) Heartbeat(ctx context.Context, job Job) (bool, error) {
 	var id int64
-	err := c.pool.QueryRow(ctx, heartbeatSQL, job.ID, job.Attempt, c.cfg.Lease.Seconds()).Scan(&id)
+	err := c.write(ctx, func(q writeQuerier) error {
+		return q.QueryRow(ctx, heartbeatSQL, job.ID, job.Attempt, c.cfg.Lease.Seconds()).Scan(&id)
+	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
@@ -432,27 +461,29 @@ func (c *Client) Reclaim(ctx context.Context) (Reclaimed, error) {
 	var out Reclaimed
 	err := onPendingConflict(func() error {
 		out = Reclaimed{}
-		rows, err := c.pool.Query(ctx, reclaimSQL, c.cfg.Kind.Name, c.cfg.MaxAttempts,
-			fmt.Sprintf("the lease expired after %s without a heartbeat", c.cfg.Lease))
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var state State
-			if err := rows.Scan(&state); err != nil {
+		return c.write(ctx, func(q writeQuerier) error {
+			rows, err := q.Query(ctx, reclaimSQL, c.cfg.Kind.Name, c.cfg.MaxAttempts,
+				fmt.Sprintf("the lease expired after %s without a heartbeat", c.cfg.Lease))
+			if err != nil {
 				return err
 			}
-			switch state {
-			case StateFailed:
-				out.Failed++
-			case StateDone:
-				out.Superseded++
-			default:
-				out.Pending++
+			defer rows.Close()
+			for rows.Next() {
+				var state State
+				if err := rows.Scan(&state); err != nil {
+					return err
+				}
+				switch state {
+				case StateFailed:
+					out.Failed++
+				case StateDone:
+					out.Superseded++
+				default:
+					out.Pending++
+				}
 			}
-		}
-		return rows.Err()
+			return rows.Err()
+		})
 	})
 	if err != nil {
 		return Reclaimed{}, fmt.Errorf("reclaiming expired %s jobs: %w", c.cfg.Kind.Name, err)
@@ -461,18 +492,32 @@ func (c *Client) Reclaim(ctx context.Context) (Reclaimed, error) {
 }
 
 const purgeSQL = `
-DELETE FROM queue_job
-WHERE kind = $1 AND state = 'done' AND finished_at < now() - make_interval(secs => $2)`
+DELETE FROM queue_job completed
+WHERE kind = $1 AND state = 'done' AND finished_at < now() - make_interval(secs => $2)
+  AND (last_error IS NOT NULL
+       OR NOT EXISTS (
+           SELECT 1 FROM queue_job failed
+           WHERE failed.kind = completed.kind AND failed.target_id = completed.target_id
+             AND failed.state = 'failed' AND failed.id < completed.id)
+       OR EXISTS (
+           SELECT 1 FROM queue_job newer
+           WHERE newer.kind = completed.kind AND newer.target_id = completed.target_id
+             AND newer.state = 'done' AND newer.last_error IS NULL AND newer.id > completed.id))`
 
 // Purge deletes this kind's done jobs older than Config.Retention and reports
-// how many went. Failed jobs are kept however old they are — they are the
-// record of what did not happen.
+// how many went. Failed jobs and the latest successful job resolving an older
+// failure are retained as completion evidence.
 func (c *Client) Purge(ctx context.Context) (int64, error) {
-	tag, err := c.pool.Exec(ctx, purgeSQL, c.cfg.Kind.Name, c.cfg.Retention.Seconds())
+	var count int64
+	err := c.write(ctx, func(q writeQuerier) error {
+		tag, err := q.Exec(ctx, purgeSQL, c.cfg.Kind.Name, c.cfg.Retention.Seconds())
+		count = tag.RowsAffected()
+		return err
+	})
 	if err != nil {
 		return 0, fmt.Errorf("purging done %s jobs: %w", c.cfg.Kind.Name, err)
 	}
-	return tag.RowsAffected(), nil
+	return count, nil
 }
 
 const listSQL = `
@@ -611,11 +656,15 @@ func (c *Client) scanJobs(rows pgx.Rows) ([]Job, error) {
 			startedAt  *time.Time
 			finishedAt *time.Time
 			lastError  *string
+			lease      *time.Time
 		)
 		if err := rows.Scan(&job.ID, &job.TargetID, &job.SerialKey, &job.Priority, &job.State,
 			&job.Attempt, &trace, &job.EnqueuedAt, &job.RunAfter,
-			&startedAt, &finishedAt, &lastError); err != nil {
+			&startedAt, &finishedAt, &lastError, &lease); err != nil {
 			return nil, err
+		}
+		if lease != nil {
+			job.LeaseExpiresAt = lease.UTC()
 		}
 		job.Kind = c.cfg.Kind
 		job.EnqueuedAt = job.EnqueuedAt.UTC()
@@ -635,4 +684,17 @@ func (c *Client) scanJobs(rows pgx.Rows) ([]Job, error) {
 		jobs = append(jobs, job)
 	}
 	return jobs, rows.Err()
+}
+
+type writeQuerier interface {
+	Querier
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}
+
+func (c *Client) write(ctx context.Context, fn func(writeQuerier) error) error {
+	if !control.Admitted(ctx) {
+		return fn(c.pool)
+	}
+	return db.InTransaction(ctx, c.pool, func(tx pgx.Tx) error { return fn(tx) })
 }

@@ -68,14 +68,20 @@ and the dev stack.
 | `hearsay:fmt-check` | hearsay | `golangci-lint fmt --diff`: the `gofmt` and `goimports` formatters `.golangci.yml` enables, which `run` does not apply |
 | `hearsay:tidy-check` | hearsay | fails if `go mod tidy` would change `go.mod` or `go.sum` |
 | `hearsay:compose-check` | hearsay | `docker compose config` on `deploy/compose` with `env.example` filled in, held to the shape in `docs/deploy.md`; `hearsay config validate` on its example configuration; `hearsay.service` held to its shape. No Docker daemon |
+| `hearsay:dev-check` | hearsay | private owner startup ordering and cancellation; retained development initialization, credential preservation and unsafe-command refusal without a Docker daemon |
 | `hearsay:helm-check` | hearsay | `helm lint --strict` and `helm template` on `deploy/helm/hearsay` with the values in `deploy/helm/ci`, held to the shape in `docs/deploy.md`; the refusals it must make; `hearsay config validate` on each config form as the kubelet mounts it. No cluster |
+| `hearsay:control-credential-check` | hearsay | the control credential commands in `docs/deploy.md`, run as written with `kubectl` rendering the Secret; its exact bytes connect and start a client against the image's owner, and a newline-terminated credential is refused. No cluster |
 | `dagger-dang-sdk:stale` | Dang SDK | fails if the SDK would regenerate anything under `.dagger` |
 | `dagger-skill:stale` | Dagger skill | fails if the vendored Dagger skill under `.claude/skills/dagger` is out of date |
+
+The Dang SDK and its helper are repository-local modules under
+[`.dagger/vendor`](.dagger/vendor/README.md). That document records their
+source commits, compiler compatibility edits and update procedure.
 
 `dagger check -l` shows collection dimensions as `*`. Use
 `dagger check -l --all --go` to expand the Go packages and tests, and
 `dagger check --go` to execute their test and generate staleness checks.
-For example, `dagger check --go --test --go-package=internal/config` runs
+For example, `dagger check --go --check=test --go-package=internal/config` runs
 that package's tests. There are currently no Go generator directives; the staleness checks still
 verify the selected packages without running generator commands.
 
@@ -102,7 +108,7 @@ outside `testdata/`; a test that opens another such file needs it added there.
 Everything else is an ordinary function, addressed as `<module> <function>`:
 
 ```sh
-dagger up                                   # Postgres plus all four services (hearsay:dev)
+dagger api call hearsay dev -o ./dist/dev    # retained Compose development bundle
 dagger api call hearsay build -o ./hearsay  # the Linux binary
 dagger api call hearsay image               # the container image hearsay ships in
 dagger api call hearsay migrate --database-url=env://HEARSAY_DATABASE_URL
@@ -228,10 +234,92 @@ agent, a script, a CI step — and the one to prefer when the test plan is known
 in advance, because the transcript is reviewable and the run is repeatable.
 The same script produces a cached result until the tree changes.
 
-`dev` has no file watcher: restarting is the reload. Stop it, run it again, and
-the rebuild is a cached one. Its database is a throwaway that starts empty every
-time, and `hearsay all` migrates it on the way up, so the schema is
-there and the rows are not.
+### Retained development stack
+
+Development needs Docker Engine with persistent daemon storage and Docker
+Compose v2.24 or newer on the machine running the launcher. Dagger builds the
+working-tree image; Compose runs Postgres, a separate migration job and the
+four service subcommands. Its public ports are loopback 8080 and 8081. Keep
+them free and run one development stack per Docker daemon.
+
+Export a rebuildable bundle, then initialize a separate retained state directory
+once:
+
+```sh
+dagger api call hearsay dev -o ./dist/dev
+sh ./dist/dev/dev "$HOME/.local/share/hearsay-dev" init
+```
+
+Fill the empty required values in
+`$HOME/.local/share/hearsay-dev/.env` as described in
+[the deployment environment](docs/deploy.md#the-env-file).
+Use distinct random tokens, a database password and matching database URL,
+and real model credentials. Set up the configuration under that directory's
+`config/` before first startup. The launcher pins `HEARSAY_IMAGE=hearsay:dev` and
+`HEARSAY_DEPLOYMENT=dev`, including when the shell supplies other values.
+It refuses to initialize an existing
+directory, so rebuilding cannot overwrite its configuration or credentials.
+
+```sh
+sh ./dist/dev/dev "$HOME/.local/share/hearsay-dev" up
+sh ./dist/dev/dev "$HOME/.local/share/hearsay-dev" status
+sh ./dist/dev/dev "$HOME/.local/share/hearsay-dev" logs
+```
+
+`up` stops the four pipeline services, refreshes its Compose file from the bundle,
+then imports the built image, runs migrations and recreates services. It keeps
+`config/` and `.env` intact. Clients wait for an authenticated private status
+response before launching their service subcommand. It returns after readiness succeeds;
+the services stay running. Interrupting `logs` only stops log following.
+Stop and remove containers with:
+
+```sh
+sh ./dist/dev/dev "$HOME/.local/share/hearsay-dev" down
+```
+
+Normal shutdown retains the Docker volumes `hearsay-dev_pgdata` and
+`hearsay-dev-inbox`, and the state directory retains configuration and
+credentials. Re-export `dev` and run `up` to rebuild and reattach the same
+stores. The connectors container is their sole inbox writer/coordinator;
+clients never mount its embedded store. Keep the same Docker context/daemon,
+deployment identity, configuration and credentials across replacement. Losing
+the daemon's storage loses these volumes, even if the bundle remains. A
+disposable Docker-in-Docker daemon or a Dagger cache is not supported storage
+for this development stack.
+
+Configuration digest mismatches refuse reopening. Follow
+[configuration changes](docs/deploy.md#changing-configuration) before changing
+an established stack; a rebuild with unchanged configuration is supported.
+Follow the deployment [rollout and drain procedures](docs/deploy.md#drain-and-rollback)
+for pending work, schema and receipt compatibility when changing versions.
+
+To deliberately discard **both** databases, including accepted pending work:
+
+```sh
+sh ./dist/dev/dev "$HOME/.local/share/hearsay-dev" reset --discard-all-data
+```
+
+Reset keeps the state directory and credentials for a fresh empty startup.
+Back up both stores before a reset if they contain work you need. Normal
+stop/rebuild never uses reset. The isolated `qa`, `playground`,
+`postgres` and `compose-smoke` fixtures are disposable test environments;
+they are separate from this retained development workflow.
+
+To verify storage recovery on a daemon without development volumes, install
+`jq`, export the bundle and run:
+
+```sh
+sh deploy/testdata/dev-recovery.sh ./dist/dev /tmp/hearsay-dev-recovery
+```
+
+The scenario starts the four services, writes a PostgreSQL marker, accepts an
+event while PostgreSQL is stopped, kills the owner, removes the containers,
+and recreates them using both retained volumes. It checks the original receipt
+and sequence, the marker and refusal of a second owner. It uses placeholder
+model credentials and an agent-session event that requires no model calls. It
+stops workers before accepting work and never calls a model provider. On exit it removes containers and retains both volumes and the
+state directory for inspection. Use the explicit reset command with that state
+directory when the evidence is no longer needed.
 
 `hearsay:migrated-postgres` runs `hearsay migrate up`, from the code under
 test, in the Postgres image's init hook, before the server opens its TCP port,
@@ -278,6 +366,15 @@ environment it detected, and the script labels the run.
 runs it alone, and `dagger check` runs it with every other test, so the gate
 holds the path on every commit. It is not run through `qa`, whose image carries
 the binary and no Go toolchain.
+
+The separate services have theirs (`cmd/hearsay/services_*_integration_test.go`):
+connectors, distiller, assertion worker and API as four processes over one
+retained inbox, the private HTTP boundary and a Postgres proxy for each, so a test
+can count a process's connections, cut it off or kill it. `--go-test` runs one by
+name, as `--go-test=TestSeparateServicesLeavePostgresIdle`.
+`TestCompareDatabaseAccess` is skipped in checks and runs through
+`dagger api call hearsay compare`. [docs/quiet-postgres.md](docs/quiet-postgres.md)
+records what the measuring ones showed.
 
 The owner-decision call has its own: `TestDecideEndToEnd` runs `hearsay all`,
 decides a stance as the owner over HTTP and over MCP with an agent carrying
@@ -514,7 +611,8 @@ current one first.
 go run ./cmd/hearsay distiller --config ./config    # L0 to L1, until you stop it
 ```
 
-The distiller is two loops over one database. The pump reads the L0 change feed
+The distiller waits on the private control boundary for stage admission. During
+an admitted stage the pump reads the L0 change feed
 and enqueues a `distill` job for the document each event belongs to; the worker
 claims those jobs and builds L1 documents. Threads can also produce chat
 bursts, wiki pages split at headings, and transcripts take a segmentation call
@@ -560,21 +658,21 @@ two jobs that run at once never touch the same topic. The worker
 shows the `assert` tier the topics the document may be continuing — reference
 overlap first, then shared words in the distillations (`l2.Store.TopicsByText`,
 which needs no `embed` tier), then embedding similarity where there is one, and only topics everyone who may
-read the document may read — and appends a stance to one or opens a new one. At
-startup it seeds `l2_entities` from `code/`, and from the root directories and
+read the document may read — and appends a stance to one or opens a new one. During
+an admitted assertion stage it seeds `l2_entities` from `code/`, and from the root directories and
 CODEOWNERS files of the GitHub repositories `code/` names (read with the
 source's token, which the worker's environment must carry), and from the
 tracker hierarchy L0 holds: an issue `part_of` its parent, in a repository a
 scope's tracker maps. It enqueues every such document it has not read, which is
-what picks up documents written before it was deployed. Between startups it
+what picks up documents written before it was deployed. During admission it
 follows the L0 change feed (consumer `assert-worker:hierarchy`) and places each
 tracker item again when its issue changes, with no model call.
 
 The API's `assert` call enqueues the same kind of job, in the transaction that
 writes an agent's L0 `assertion` event, under the scope of the topic it names;
 its target is the event. The worker appends that stance with no model call:
-class `agent`, authored by the agent, evidence the L1 documents it cites. At
-startup it also enqueues every `assertion` event no stance was appended from.
+class `agent`, authored by the agent, evidence the L1 documents it cites. During
+admission it also enqueues every `assertion` event no stance was appended from.
 
 Four rules to know before changing it:
 

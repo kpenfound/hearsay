@@ -437,11 +437,6 @@ func (c *Connector) Stream(ctx context.Context, sink connector.Sink) error {
 				if err := json.Unmarshal(e.D, &v); err != nil {
 					return err
 				}
-				c.mu.Lock()
-				c.session = v.SessionID
-				c.resumeURL = v.ResumeGatewayURL
-				c.mu.Unlock()
-				c.setHealth(connector.HealthOK, "connected")
 				if requester, ok := sink.(connector.ResyncRequester); ok {
 					for _, id := range c.containers {
 						if err := requester.RequestResync(ctx, id); err != nil && !errors.Is(err, connector.ErrNoResyncStore) {
@@ -449,6 +444,11 @@ func (c *Connector) Stream(ctx context.Context, sink connector.Sink) error {
 						}
 					}
 				}
+				c.mu.Lock()
+				c.session = v.SessionID
+				c.resumeURL = v.ResumeGatewayURL
+				c.mu.Unlock()
+				c.setHealth(connector.HealthOK, "connected")
 			}
 			if e.T == "RESUMED" {
 				c.setHealth(connector.HealthOK, "connected")

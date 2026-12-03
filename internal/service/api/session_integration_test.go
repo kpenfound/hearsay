@@ -105,6 +105,7 @@ func TestNextActionTracesToLatestBundleOnItsScope(t *testing.T) {
 		t.Fatal(err)
 	}
 	var trace api.SessionTrace
+	w.admitAudits(t)
 	if err := json.Unmarshal(w.http(t, kyle, "get_session", map[string]any{"assertion": asserted.ID}), &trace); err != nil {
 		t.Fatal(err)
 	}
@@ -213,6 +214,7 @@ func TestAssertionTracesToSessionAndBundles(t *testing.T) {
 		t.Fatalf("assertion session = %+v, %v", as, err)
 	}
 	args := map[string]any{"assertion": asserted.ID}
+	w.admitAudits(t)
 	httpBody := w.http(t, kyle, "get_session", args)
 	mcpBody, isError := w.mcp(t, kyle, "get_session", args)
 	if isError || !bytes.Equal(httpBody, mcpBody) {
@@ -302,6 +304,7 @@ func TestAssertionTracesToSessionAndBundles(t *testing.T) {
 		t.Errorf("get_l0 of a closed audit = %d, want 404", status)
 	}
 	var refused api.SessionTrace
+	w.admitAudits(t)
 	if err := json.Unmarshal(w.http(t, kyle, "get_session", args), &refused); err != nil {
 		t.Fatal(err)
 	}
@@ -342,6 +345,7 @@ func TestAssertionTracesToSessionAndBundles(t *testing.T) {
 	if status, _ := w.post(t, "/v1/get_session", kyle, string(mustJSON(t, map[string]any{"assertion": ordinary.ID}))); status != http.StatusNotFound {
 		t.Errorf("unlinked assertion has a session: %d", status)
 	}
+	w.admitAudits(t)
 	audits, err := l0.New(w.pool).List(t.Context(), l0.ListOptions{Filter: l0.Filter{Source: api.AuditSource, Kind: connector.KindAudit}, Newest: true, Limit: 50})
 	if err != nil {
 		t.Fatal(err)

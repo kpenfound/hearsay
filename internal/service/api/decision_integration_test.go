@@ -186,7 +186,7 @@ func newDecisionWorld(t *testing.T, repo config.Repo, models *tiers) *decisionWo
 	if w.asserts, err = queue.New(pool, queue.Config{Kind: l2.AssertKind()}); err != nil {
 		t.Fatal(err)
 	}
-	calls, err := api.NewCalls(pool, cfg.Repo, nil)
+	calls, err := trustedCalls(t, pool, cfg.Repo, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

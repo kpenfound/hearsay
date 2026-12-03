@@ -190,3 +190,6 @@ func (c *Connector) Close(context.Context) error { return nil }
 func (c *Connector) Poll(context.Context, connector.Sink) error {
 	return errors.New("drive polling needs a durable cursor")
 }
+
+// RequiresAuthority confines collection to admitted source work.
+func (c *Connector) RequiresAuthority() bool { return true }

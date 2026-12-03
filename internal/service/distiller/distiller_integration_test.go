@@ -19,6 +19,8 @@ import (
 
 	"github.com/kpenfound/hearsay/internal/config"
 	"github.com/kpenfound/hearsay/internal/connector"
+	"github.com/kpenfound/hearsay/internal/control"
+	"github.com/kpenfound/hearsay/internal/control/controltest"
 	"github.com/kpenfound/hearsay/internal/db/dbtest"
 	"github.com/kpenfound/hearsay/internal/l0"
 	"github.com/kpenfound/hearsay/internal/l1"
@@ -44,14 +46,17 @@ func startDistiller(t *testing.T, pool *pgxpool.Pool, src string) (stop func() e
 	if err != nil {
 		t.Fatalf("building the fake registry: %v", err)
 	}
+	backend := controltest.Open(t)
+	controltest.Start(t, backend, controltest.Participant{Name: distiller.Name, Stage: control.Distill})
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() {
 		done <- distiller.Run(ctx, testConfig(src), distiller.Deps{
+			Control:   backend,
 			Pool:      pool,
 			LLM:       registry,
 			Judgments: fixtureJev(t).judgments(),
-			Pump:      distiller.PumpOptions{Quiet: 0, Interval: 100 * time.Millisecond, Batch: l0.MaxLimit},
+			Pump:      distiller.PumpOptions{Quiet: 0, Batch: l0.MaxLimit},
 		})
 	}()
 	return func() error {

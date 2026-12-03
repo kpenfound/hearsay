@@ -21,12 +21,14 @@ import (
 	"github.com/kpenfound/hearsay/internal/config"
 	"github.com/kpenfound/hearsay/internal/config/configtest"
 	"github.com/kpenfound/hearsay/internal/connector"
+	"github.com/kpenfound/hearsay/internal/control/controltest"
 	"github.com/kpenfound/hearsay/internal/db/dbtest"
 	"github.com/kpenfound/hearsay/internal/l0"
 	"github.com/kpenfound/hearsay/internal/l1"
 	"github.com/kpenfound/hearsay/internal/l2"
 	"github.com/kpenfound/hearsay/internal/l3"
 	"github.com/kpenfound/hearsay/internal/principal"
+	"github.com/kpenfound/hearsay/internal/service"
 	"github.com/kpenfound/hearsay/internal/service/api"
 )
 
@@ -59,11 +61,15 @@ func repo(src string) config.Repo {
 
 func newWorld(t *testing.T) *world {
 	t.Helper()
+	return newWorldIn(t, dbtest.Pool(t))
+}
+
+func newWorldIn(t *testing.T, pool *pgxpool.Pool) *world {
+	t.Helper()
 	t.Setenv("HEARSAY_TEST_KYLE_TOKEN", "test-kyle-api-credential")
 	t.Setenv("HEARSAY_TEST_SAM_TOKEN", "test-sam-api-credential")
 	t.Setenv("HEARSAY_TEST_SHED_TOKEN", "test-shed-api-credential")
 	t.Setenv("HEARSAY_TEST_PEEK_TOKEN", "test-peek-api-credential")
-	pool := dbtest.Pool(t)
 	w := &world{src: dbtest.UniqueID(), pool: pool, client: client{credential: testCredential}}
 	w.project = "acme/" + w.src
 	w.scope = "tracker:" + w.src + ":" + w.project + "#12"
@@ -125,11 +131,12 @@ func newWorld(t *testing.T) *world {
 	stance(inherited, w.pr, "deploys go through the queue", 2, l2.TierInferred, l2.JudgementUnknown, public)
 	stance(hidden, w.secret, "we name them", 3, l2.TierInferred, l2.JudgementUnknown, private)
 
-	calls, err := api.NewCalls(pool, repo(w.src), nil)
+	calls, err := trustedCalls(t, pool, repo(w.src), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	w.calls = calls
+	w.admitAudits = func(t *testing.T) { admitAudits(t, calls, pool) }
 	w.server = httptest.NewServer(api.Handler(calls, pool))
 	t.Cleanup(w.server.Close)
 	return w
@@ -434,6 +441,7 @@ func TestEveryBundleServedIsAnAuditEvent(t *testing.T) {
 	w := newWorld(t)
 	body := w.http(t, shedKyle, "get_bundle", map[string]any{"scope": w.scope})
 	w.mcp(t, sam, "get_bundle", map[string]any{"scope": w.scope})
+	w.admitAudits(t)
 
 	events, err := l0.New(w.pool).List(t.Context(), l0.ListOptions{Filter: l0.Filter{Source: api.AuditSource, Kind: connector.KindAudit}, Newest: true, Limit: 50})
 	if err != nil {
@@ -585,14 +593,20 @@ func TestMCPSpeaksTheProtocol(t *testing.T) {
 	}
 }
 
-func TestReadinessSaysWhenTheDatabaseIsGone(t *testing.T) {
+func TestReadinessReportsAnObservedDatabaseFailure(t *testing.T) {
 	closed := dbtest.Pool(t)
 	closed.Close()
-	calls, err := api.NewCalls(closed, config.Repo{}, nil)
+	calls, err := trustedCalls(t, closed, config.Repo{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := httptest.NewServer(api.Handler(calls, closed))
+	local := service.NewReadiness()
+	local.Initialized()
+	ctx := service.WithReadiness(t.Context(), local)
+	if _, err := closed.Exec(ctx, "SELECT 1"); err == nil {
+		t.Fatal("closed pool query succeeded")
+	}
+	server := httptest.NewServer(api.Handler(calls, closed, local))
 	defer server.Close()
 	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL+"/readyz", nil)
 	resp, err := http.DefaultClient.Do(req)
@@ -601,7 +615,7 @@ func TestReadinessSaysWhenTheDatabaseIsGone(t *testing.T) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(body), "unreachable") {
+	if resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(body), "last database operation failed") {
 		t.Errorf("GET /readyz with the database gone = %d %s, want 503 saying so", resp.StatusCode, body)
 	}
 }
@@ -615,7 +629,9 @@ func TestRunServesUntilCancelled(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- api.Run(ctx, &config.Config{}, api.Deps{Pool: pool, Listener: listener}) }()
+	go func() {
+		done <- api.Run(ctx, &config.Config{}, api.Deps{Control: controltest.Open(t), Pool: pool, Listener: listener})
+	}()
 
 	base := "http://" + listener.Addr().String()
 
@@ -878,7 +894,7 @@ func TestATopicIsContestedUntilAMergedPullRequestSettlesIt(t *testing.T) {
 	}
 	strict := repo(w.src)
 	strict.Authority = loaded.Authority
-	calls, err := api.NewCalls(w.pool, strict, nil)
+	calls, err := trustedCalls(t, w.pool, strict, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

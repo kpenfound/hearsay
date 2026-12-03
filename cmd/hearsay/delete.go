@@ -12,14 +12,19 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/kpenfound/hearsay/internal/authorization"
 	"github.com/kpenfound/hearsay/internal/config"
 	"github.com/kpenfound/hearsay/internal/db"
 	"github.com/kpenfound/hearsay/internal/deletion"
+	"github.com/kpenfound/hearsay/internal/service"
 )
 
 func runDelete(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs, cfg, configPath := newFlagSet("delete", stderr)
 	resolveDatabase := databaseFlag(fs, cfg)
+	if err := controlFlags(fs, cfg, false); err != nil {
+		return err
+	}
 	event := fs.String("event", "", "L0 event id")
 	author := fs.String("author", "", "configured principal or source:native-id")
 	reason := fs.String("reason", "", "reason for deletion (required, preview or not)")
@@ -87,7 +92,24 @@ func runDelete(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	defer pool.Close()
 	sel := deletion.Selector{Event: *event, ArtifactSource: artifactSource, ArtifactID: artifactID, Author: *author}
 	if *apply {
-		applied, err := deletion.Apply(ctx, pool, repo, sel, *reason, *operator)
+		cfg.Repo = repo
+		backend, _, err := service.OpenControl(ctx, cfg, false)
+		if err != nil {
+			return err
+		}
+		digest, err := repo.SecurityDigest()
+		if err != nil {
+			return err
+		}
+		safety := authorization.Authority{Backend: backend, Digest: digest}.WithSources(repo.Sources)
+		if err := safety.Initialize(ctx); err != nil {
+			return err
+		}
+		id, err := authorization.NewID()
+		if err != nil {
+			return err
+		}
+		applied, err := deletion.ApplyFenced(ctx, pool, repo, safety, deletion.Request{ID: "del_" + id, Selectors: []deletion.Selector{sel}, Reason: *reason, Operator: *operator})
 		if err != nil {
 			return err
 		}

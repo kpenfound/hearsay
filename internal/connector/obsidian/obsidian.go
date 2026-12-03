@@ -499,3 +499,6 @@ func frontmatter(data []byte) (json.RawMessage, error) {
 	}
 	return json.Marshal(value)
 }
+
+// RequiresAuthority confines collection to admitted source work.
+func (c *Connector) RequiresAuthority() bool { return true }

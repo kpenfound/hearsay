@@ -5,6 +5,7 @@ package connectors_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"slices"
 	"strings"
@@ -14,8 +15,10 @@ import (
 
 	"github.com/kpenfound/hearsay/internal/config"
 	"github.com/kpenfound/hearsay/internal/connector"
+	"github.com/kpenfound/hearsay/internal/control/controltest"
 	"github.com/kpenfound/hearsay/internal/db"
 	"github.com/kpenfound/hearsay/internal/db/dbtest"
+	"github.com/kpenfound/hearsay/internal/inbox"
 	"github.com/kpenfound/hearsay/internal/l0"
 	"github.com/kpenfound/hearsay/internal/poll"
 	"github.com/kpenfound/hearsay/internal/service/connectors"
@@ -47,7 +50,9 @@ func TestTheServiceIngestsIntoL0AndKeepsItsPosition(t *testing.T) {
 	src := connector.SourceConfig{ID: id, Type: connector.FakeType, Containers: []string{"C123"}, Refresh: time.Millisecond}
 	cfg := &config.Config{Repo: config.Repo{Sources: []connector.SourceConfig{src}}}
 	store := l0.New(pool)
-	cursors := l0.NewBackfillCursors(pool)
+	local := controltest.Open(t)
+	boundary := fixtureControl(t, cfg, local, pool, store)
+	cursors := connector.LocalCursors{Backend: local}
 
 	fake := connector.NewFake(src)
 	fake.Queue = []connector.Event{fake.NewEvent(connector.KindMessage, "m1", "polled")}
@@ -58,7 +63,7 @@ func TestTheServiceIngestsIntoL0AndKeepsItsPosition(t *testing.T) {
 	first := &pager{Fake: fake}
 
 	addr, stop := run(t, cfg, connectors.Deps{
-		Pool:     pool,
+		Pool: pool, Control: boundary,
 		Registry: fakeRegistry(t, map[string]connector.Connector{id: first}),
 	})
 
@@ -108,7 +113,7 @@ func TestTheServiceIngestsIntoL0AndKeepsItsPosition(t *testing.T) {
 	second := &pager{Fake: connector.NewFake(src)}
 	second.Pages = fake.Pages
 	addr, stop = run(t, cfg, connectors.Deps{
-		Pool:     pool,
+		Pool: pool, Control: boundary,
 		Registry: fakeRegistry(t, map[string]connector.Connector{id: second}),
 	})
 	poll.Until(t, "the restarted process to read the stored position", func() bool {
@@ -126,51 +131,28 @@ func TestTheServiceIngestsIntoL0AndKeepsItsPosition(t *testing.T) {
 	}
 }
 
-func TestReadyzFailsWhenTheDatabaseIsUnreachable(t *testing.T) {
-	pool := dbtest.Pool(t)
-	pool.Close()
-
-	addr, stop := run(t, &config.Config{}, connectors.Deps{
-		Pool:    pool,
-		Sink:    &connector.Recorder{},
-		Cursors: connector.NewMemoryCursors(),
-	})
-	code, body := get(t, addr, "/readyz")
-	if code != http.StatusServiceUnavailable {
-		t.Errorf("GET /readyz with an unreachable database = %d, want 503: %s", code, body)
-	}
-
-	for _, secret := range []string{"127.0.0.1", "hearsay@", "closed"} {
-		if strings.Contains(body, secret) {
-			t.Errorf("the readiness body carries %q, which is the operator's to read in the log: %s", secret, body)
-		}
-	}
-	if err := stop(); err != nil {
-		t.Fatalf("Run() = %v, want nil", err)
-	}
-}
-
-func TestReadyzFailsWhenTheSchemaIsBehindTheBinary(t *testing.T) {
-	pool, err := db.Open(t.Context(), dbtest.Create(t, "hearsay_behind"))
-	if err != nil {
-		t.Fatalf("Open() = %v, want no error", err)
-	}
-	defer pool.Close()
-
-	addr, stop := run(t, &config.Config{}, connectors.Deps{
-		Pool:    pool,
-		Sink:    &connector.Recorder{},
-		Cursors: connector.NewMemoryCursors(),
-	})
-	code, body := get(t, addr, "/readyz")
-	if code != http.StatusServiceUnavailable {
-		t.Errorf("GET /readyz against an unmigrated database = %d, want 503: %s", code, body)
-	}
-	if !strings.Contains(body, "migrate up") {
-		t.Errorf("the readiness body does not say what to run: %s", body)
-	}
-	if err := stop(); err != nil {
-		t.Fatalf("Run() = %v, want nil", err)
+func TestStartupRejectsAnUnavailableOrUnmigratedDatabase(t *testing.T) {
+	for _, tc := range []string{"unavailable", "schema behind"} {
+		t.Run(tc, func(t *testing.T) {
+			pool := dbtest.Pool(t)
+			if tc == "unavailable" {
+				pool.Close()
+			} else {
+				var err error
+				pool, err = db.Open(t.Context(), dbtest.Create(t, "hearsay_behind"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer pool.Close()
+			}
+			err := connectors.Run(t.Context(), &config.Config{}, connectors.Deps{Pool: pool, Sink: &connector.Recorder{}, Cursors: connector.NewMemoryCursors()})
+			if err == nil {
+				t.Fatal("startup accepted an unusable database")
+			}
+			if tc == "schema behind" && !errors.Is(err, db.ErrSchemaBehind) {
+				t.Fatalf("startup = %v", err)
+			}
+		})
 	}
 }
 
@@ -207,7 +189,12 @@ func TestTheServiceRecordsAndAppliesACommand(t *testing.T) {
 			src := connector.SourceConfig{ID: id, Type: connector.FakeType, Containers: []string{"C123"}, Refresh: time.Hour, ReadOnly: tt.readOnly}
 			cfg := &config.Config{Repo: config.Repo{Sources: []connector.SourceConfig{src}}}
 			fake := connector.NewFake(src)
-			addr, stop := run(t, cfg, connectors.Deps{Pool: pool, Registry: fakeRegistry(t, map[string]connector.Connector{id: fake})})
+			local, err := inbox.Open(t.Context(), inbox.Options{Directory: t.TempDir(), Deployment: "test", ConfigDigest: "digest", MaxBytes: 1 << 20, MaxPending: 10, MaxPayload: 1 << 16, OutcomeRetention: time.Hour})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = local.Close() }()
+			addr, stop := run(t, cfg, connectors.Deps{Pool: pool, Control: local, Registry: fakeRegistry(t, map[string]connector.Connector{id: fake})})
 			defer func() {
 				if err := stop(); err != nil {
 					t.Errorf("Run() = %v, want nil", err)
@@ -238,6 +225,9 @@ func TestTheServiceRecordsAndAppliesACommand(t *testing.T) {
 				if got.Outcome != tt.want {
 					t.Errorf("the result is %+v, want %s", got, tt.want)
 				}
+			}
+			if stats, err := local.Stats(t.Context()); err != nil || stats.Sequence != 0 || stats.Pending != 0 {
+				t.Fatalf("synchronous command queued ingestion: %+v, %v", stats, err)
 			}
 			if got := artifactsIn(t, store, id); !slices.Equal(got, tt.recorded) {
 				t.Errorf("L0 holds %v, want %v", got, tt.recorded)

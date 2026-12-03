@@ -229,7 +229,7 @@ func TestTraversePrincipalsAreTerminal(t *testing.T) {
 
 	r := repo(w.src)
 	r.Principals[0].Name = "Kyle"
-	calls, err := api.NewCalls(w.pool, r, nil)
+	calls, err := trustedCalls(t, w.pool, r, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,7 +276,7 @@ func TestTraverseReachByAgentClass(t *testing.T) {
 	for _, p := range principals {
 		t.Setenv(p.TokenEnv, "reach-"+p.ID+"-credential")
 	}
-	calls, err := api.NewCalls(pool, config.Repo{Principals: principals}, nil)
+	calls, err := trustedCalls(t, pool, config.Repo{Principals: principals}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -393,6 +393,7 @@ func TestTraverseAuditContainsOnlyHandleIDs(t *testing.T) {
 		t.Fatalf("invalid audit call=%+v %+v", a, b)
 	}
 
+	w.admitAudits(t)
 	rows, err := w.pool.Query(t.Context(), `SELECT payload->'native' FROM l0_events WHERE source='hearsay' AND payload->'native'->>'session'=$1 AND payload->'native'->>'session_source'=$2 ORDER BY seq`, session, source)
 	if err != nil {
 		t.Fatal(err)

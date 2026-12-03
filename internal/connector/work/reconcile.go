@@ -24,7 +24,7 @@ func (c *Connector) Poll(ctx context.Context, sink connector.Sink) error {
 		return errors.New("work requires an artifact reader")
 	}
 	c.shared.attach(c.source, sink)
-	works, err := c.workReader(reader)
+	works, err := c.workReader(ctx, reader)
 	if err != nil {
 		return err
 	}
@@ -63,7 +63,10 @@ func (c *Connector) reconcile(ctx context.Context, sink connector.Sink, reader c
 		return err
 	}
 	for _, owner := range c.shared.ownersOf(c.source) {
-		peer, ok := c.shared.sink(owner)
+		peer, ok := connector.SourceSink(ctx, owner)
+		if !ok {
+			peer, ok = c.shared.sink(owner)
+		}
 		if !ok {
 			return fmt.Errorf("owner source %s is not running in this process", owner)
 		}

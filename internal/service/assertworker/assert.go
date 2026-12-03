@@ -154,7 +154,7 @@ func (a *Asserter) Handle(ctx context.Context, job queue.Job) error {
 		return nil
 	}
 	if strings.HasPrefix(job.TargetID, l2.WithdrawalTarget) {
-		return pgx.BeginFunc(ctx, a.pool, func(tx pgx.Tx) error {
+		return queue.InJobTransaction(ctx, a.pool, func(tx pgx.Tx) error {
 			_, err := l2.New(tx).RerunDeletedEvidence(ctx, strings.TrimPrefix(job.TargetID, l2.WithdrawalTarget), job.SerialKey)
 			return err
 		})
@@ -239,7 +239,7 @@ func (a *Asserter) assert(ctx context.Context, docID, scope string, queueDelay *
 	}
 	batch.observation.GenerativeCalls, batch.observation.GenerativeAttempts, batch.observation.GenerativeUsage = accounting.Snapshot()
 
-	err = pgx.BeginFunc(ctx, a.pool, func(tx pgx.Tx) error {
+	err = queue.InJobTransaction(ctx, a.pool, func(tx pgx.Tx) error {
 		if err := a.commitJudgments(ctx, tx, batch.records, nil, l1.JournalCommitOptions{}); err != nil {
 			return err
 		}

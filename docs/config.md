@@ -152,7 +152,9 @@ configuration repository.
 **At startup, once.** Every process reads it, validates it and either starts or
 refuses. Nothing polls, nothing watches, and there is no reload signal. A
 configuration change is a deploy: change the repository, let
-`hearsay config validate` gate the merge, roll the processes.
+`hearsay config validate` gate the merge, stop the processes, move the retained
+inbox with `hearsay reconfigure` and start them
+([Changing configuration](deploy.md#changing-configuration)).
 
 Every process logs `configuration loaded` at startup with a `config_digest`,
 which `hearsay config validate` prints too. Two processes reporting the same
@@ -631,6 +633,10 @@ owner's words and the agent's answer of an exchange are two requests.
 [The connector contract](connector-contract.md#conversation-kern) has the
 request, its responses and the stored event.
 
+Valid posts return `202` with a durable queued receipt. Acceptance and
+authenticated receipt lookup use local storage without accessing Postgres;
+ingestion replay determines the eventual stored, unchanged or deleted outcome.
+
 <!-- example: conversation/hearsay.yaml -->
 ```yaml
 sources:
@@ -843,15 +849,20 @@ source ids must be configured; repositories may arrive later.
 
 | Status | When |
 |---|---|
-| 202 `{"id":"<event id>"}` | Written or already held; a project's access propagation is complete |
-| 204 | A deletion of something not held |
+| 202 `{"status":"queued","receipt":{"id":"<receipt>","sequence":1}}` | Durably accepted locally; authoritative Work checks and access propagation execute during replay |
 | 400 | Invalid request; the body says why |
 | 401 | Missing or unknown token |
 | 403 | Poster excluded, attribution from a non-attributor, or author not a configured human or agent |
-| 405 | Anything but POST |
-| 409 | Rewritten revision key, missing project, a missing workstream, an unheld superseded decision, or a document or decision id already held elsewhere in the project (the body says where) |
+| 405 | Unsupported method; authenticated GET of `/hooks/<source>/receipts/<receipt>` retrieves an outcome |
+| 409 | An acceptance identity reused with different bytes |
+| 410 | Acceptance identity has expired; no new acceptance is made |
 | 413 | Body over 4 MiB |
-| 500 | Ingestion or propagation failed; retry |
+| 503 | Durable acceptance or storage unavailable; retry the same identity and bytes |
+
+Database-dependent conflicts such as a missing project/workstream, revision-key
+reuse or inadmissible supersession resolve through the receipt. An ingestion
+acknowledgement does not establish that project access propagation completed.
+See [asynchronous acceptance](connector-contract.md#durable-asynchronous-acceptance-and-replay).
 
 ## `scopes/`
 
@@ -1620,8 +1631,9 @@ Every answer is recorded in the judgment journal with the inputs it read, and
 a later run over the same inputs reuses it rather than asking again, so a model
 upgrade never reinterprets a judgment already made. Worker `/readyz` reports
 `judgments.healthy`, `last_failure`, `observations`, `attempts` and `failures`;
-a failing Jev does not make a worker unready, because the jobs that need it
-fail and are retried. Reads, search, authorization, standing, human commands
+a failed last judgment makes the worker unready until a successful judgment.
+Routine readiness reads local status without querying Postgres. Reads, search,
+authorization, standing, human commands
 and gestures, and deletion never call Jev. Confidence is not correctness:
 negation, ambiguous topics, proposal-versus-decision and adversarial text are
 worth measuring on a team's own sources with `hearsay eval judgments`.
@@ -2018,3 +2030,78 @@ Named deliberately, so that the absence is a decision rather than an oversight.
   from ([human feedback loop](design.md#human-feedback-loop)).
 - **Secrets.** Configuration names an environment variable; it never holds a
   value. How that variable is populated is the deployment's business.
+
+## Durable owner and private clients
+
+The service subcommands take process flags or environment variables for local
+durable storage and private coordination. These settings are separate from the
+GitOps YAML schema and from public webhook/API routing. Migration and diagnostic
+commands do not open the inbox.
+
+| Flag | Environment | Default / requirement |
+|---|---|---|
+| `--control-mode` | `HEARSAY_CONTROL_MODE` | `owner` for connectors and development all-mode; `client` for API and workers. Source shards use `client`. Empty or unknown modes are refused. |
+| `--data-dir` | `HEARSAY_DATA_DIR` | Required for an owner: existing absolute directory on retained writable local storage. Clients refuse this setting. |
+| `--data-retained` | `HEARSAY_DATA_RETAINED` | `false`; an owner requires `true`, acknowledging volume retention across replacement containers. |
+| `--control-listen` | `HEARSAY_CONTROL_LISTEN` | `127.0.0.1:8084`; owner only, separate private listener. |
+| `--control-url` | `HEARSAY_CONTROL_URL` | `http://127.0.0.1:8084`; clients address the sole owner. |
+| `--deployment` | `HEARSAY_DEPLOYMENT` | Required stable deployment identity, matching on every peer and on retained storage. |
+| `--control-token-env` | `HEARSAY_CONTROL_TOKEN_ENV` | `HEARSAY_CONTROL_TOKEN`; names an environment variable containing at least 32 credential bytes. |
+| `--inbox-max-bytes` | `HEARSAY_INBOX_MAX_BYTES` | `1073741824` (1 GiB) logical retained budget, including identity hashes and local state; minimum 4096. |
+| `--inbox-max-pending` | `HEARSAY_INBOX_MAX_PENDING` | `100000` unresolved records; positive. |
+| `--inbox-max-payload` | `HEARSAY_INBOX_MAX_PAYLOAD` | `1048576` (1 MiB) per record or state value; positive, at most 4 MiB. |
+| `--inbox-outcome-retention` | `HEARSAY_INBOX_OUTCOME_RETENTION` | `168h` (seven days) after a resolved outcome; positive Go duration. |
+
+Flags override environment values. Invalid environment values refuse startup.
+The data directory must grant its owner read/write/search and must not grant group
+or world write permission; the database file is mode 0600. The runtime validates
+these permissions, integrity, schema, deployment and configuration digest, and
+refuses a second writer. The operator's retention acknowledgement is required
+because a process cannot establish a volume's survival across container deletion.
+Do not point it at temporary storage, a shared network filesystem or a mount used
+by another owner. API and worker processes connect over the private boundary and
+must not mount the database. All peers load the same configuration digest.
+
+Provision the owner directory and supply the private credential through the
+service environment or secret mechanism, then start the owner:
+
+```sh
+hearsay connectors --config ./hearsay.yaml --deployment team \
+  --data-dir /var/lib/hearsay --data-retained --control-listen 127.0.0.1:8084
+hearsay api --config ./hearsay.yaml --deployment team \
+  --control-url http://127.0.0.1:8084
+```
+
+These commands also require the ordinary database and source/model settings for
+their service roles. Inbox append, receipt lookup, cursor/resync state and private
+messages themselves do not use Postgres. Development `hearsay all` uses one
+owner with shared interfaces; give it the same retained-directory and identity
+flags. Additional connectors processes use `--control-mode client`, an explicit
+source selection and the owner's URL, with no data-directory setting.
+
+For separate hosts or pods, bind the owner to an isolated service address and
+restrict connectivity to trusted Hearsay peers. Plain HTTP requires a trusted
+private network or encrypted service tunnel; HTTPS URLs can terminate at a private
+TLS proxy. The credential is a service secret with access to pending work, not a
+public API token. Never expose the private port through public ingress.
+
+Capacity and storage failures refuse acceptance. Retention removes only resolved
+payloads/outcomes; pending and retryable records remain. Expired, unknown and
+foreign receipts all return not found, which must not be interpreted as a success.
+Minimal identity hashes remain budgeted so retries cannot reaccept expired work.
+The logical budget differs from physical filesystem usage; leave room for bbolt
+pages and file growth. Recovery reattaches the original retained directory and
+matching identity/configuration while every other owner is stopped. See the
+[inbox storage contract](../internal/inbox/README.md) and
+[private protocol](../internal/control/README.md) for failure, retry, retention,
+fencing and backup semantics.
+
+Supported Compose and Helm layouts supply one owner with retained writable storage
+and private clients with no store mount. Both require one process per role; the
+chart refuses unsafe replica counts, disabled storage and shared RWX ownership.
+See [deployment operation](deploy.md) for retained volume permissions, private
+credentials, maintenance replacement, drain, rollback and paired storage recovery.
+An existing inbox is bound to its configuration digest: an ordinary restart with
+a different digest is refused, and deleting or editing its metadata is not a
+configuration migration. `hearsay reconfigure` moves it, with every service
+stopped ([Changing configuration](deploy.md#changing-configuration)).

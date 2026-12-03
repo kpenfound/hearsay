@@ -13,8 +13,10 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/kpenfound/hearsay/internal/authorization"
 	"github.com/kpenfound/hearsay/internal/connector/conversation"
 	"github.com/kpenfound/hearsay/internal/deletion"
+	"github.com/kpenfound/hearsay/internal/inbox"
 	"github.com/kpenfound/hearsay/internal/l0"
 	"github.com/kpenfound/hearsay/internal/l1"
 	"github.com/kpenfound/hearsay/internal/principal"
@@ -127,7 +129,7 @@ func (c *Calls) deleteEvents(ctx context.Context, caller Caller, raw json.RawMes
 
 	call := deletion.Call{Events: named, IdempotencyID: args.IdempotencyID, Carrier: caller.Agent}
 	recorded := deletion.Selector{Call: &call}
-	applied, err := deletion.ApplyRequest(ctx, c.pool, c.repo, deletion.Request{
+	request := deletion.Request{
 		ID:        deletionID(caller.Principal, caller.Agent, args.IdempotencyID),
 		Selectors: selectors,
 		Recorded:  &recorded,
@@ -136,7 +138,28 @@ func (c *Calls) deleteEvents(ctx context.Context, caller Caller, raw json.RawMes
 		Guard: func(ctx context.Context, tx pgx.Tx, p deletion.Preview) error {
 			return authorizeDeletion(ctx, tx, own, named, p.Events)
 		},
-	})
+	}
+	if err := deletion.Prepare(ctx, *c.security, request); err != nil {
+		if errors.Is(err, inbox.ErrConflict) {
+			return nil, refusal(http.StatusConflict, ReasonConflict, "this idempotency_id was already used for a different request")
+		}
+		return nil, err
+	}
+	if _, err := c.security.Begin(ctx, request.ID, "*", authorization.Deletion); err != nil {
+		if errors.Is(err, inbox.ErrFenced) {
+			return c.completedDeletion(ctx, caller, named, request.ID)
+		}
+		return nil, err
+	}
+	stamp, err := c.security.DeletionStamp(ctx)
+	if err != nil {
+		return nil, errAuthority
+	}
+	if marker, ok := ctx.Value(responseKey{}).(*responseStamp); ok {
+		marker.stamp = stamp
+	}
+	applied, err := deletion.ApplyFenced(ctx, c.pool, c.repo, *c.security, request)
+
 	switch {
 	case errors.Is(err, errNotOwned):
 		return nil, errDeleteNotFound
@@ -225,4 +248,16 @@ func (c *Calls) alreadyDeleted(ctx context.Context, named []string) (*Deleted, e
 		return nil, err
 	}
 	return &Deleted{DeletionID: id, Deleted: []string{}, Kept: kept}, nil
+}
+
+func (c *Calls) completedDeletion(ctx context.Context, caller Caller, named []string, id string) (*Deleted, error) {
+	prior, err := deletion.Show(ctx, c.pool, id)
+	if err != nil {
+		return nil, err
+	}
+	call := prior.Selector.Call
+	if prior.Operator != caller.Principal || call == nil || call.Carrier != caller.Agent || !slices.Equal(call.Events, named) {
+		return nil, refusal(http.StatusConflict, ReasonConflict, "this idempotency_id was already used for a different request")
+	}
+	return &Deleted{DeletionID: id, Deleted: nonNil(prior.Events), Kept: kept}, nil
 }

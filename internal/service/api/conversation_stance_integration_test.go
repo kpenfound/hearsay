@@ -60,7 +60,7 @@ func TestAStanceRestingOnAConversationIsOnlyTheOwners(t *testing.T) {
 
 	strict := repo(w.src)
 	strict.Authority = loadAuthority(t, "scope: \"*\"\nranking: [dm, merged_pr]\n")
-	calls, err := api.NewCalls(w.pool, strict, nil)
+	calls, err := trustedCalls(t, w.pool, strict, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

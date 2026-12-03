@@ -52,14 +52,15 @@ const followUpWithin = 5 * time.Minute
 // configuration can produce, and a merge refuses a topic they may not read as
 // one that does not exist.
 type Interactions struct {
-	db           *pgxpool.Pool
-	commands     *l2.Commands
-	allow        connector.Allowlist
-	apps         map[string]*discord.App
-	answerWithin time.Duration
-	stopping     context.Context
-	stop         context.CancelFunc
-	work         sync.WaitGroup
+	db                *pgxpool.Pool
+	commands          *l2.Commands
+	allow             connector.Allowlist
+	apps              map[string]*discord.App
+	answerWithin      time.Duration
+	stopping          context.Context
+	stop              context.CancelFunc
+	work              sync.WaitGroup
+	invalidateContent func(context.Context) error
 }
 
 // NewInteractions builds the adapter for these applications.
@@ -222,7 +223,14 @@ func (h *Interactions) run(ctx context.Context, app *discord.App, in discord.Int
 			req.Target = discord.ThreadArtifact(in.Channel.ID)
 		}
 	}
-	return answerText(h.commands.Apply(ctx, req), in.Subcommand)
+	result := h.commands.Apply(ctx, req)
+	if h.invalidateContent != nil {
+		if err := h.invalidateContent(ctx); err != nil {
+			telemetry.Logger(ctx).ErrorContext(ctx, "invalidating command read projections failed", "source", app.Source, "interaction", in.ID, "error", err)
+			return "Hearsay could not confirm the command's read invalidation; retry the command."
+		}
+	}
+	return answerText(result, in.Subcommand)
 }
 
 func answerText(res connector.CommandResult, verb string) string {

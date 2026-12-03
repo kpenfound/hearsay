@@ -142,7 +142,6 @@ func TestConfigValidate(t *testing.T) {
 		{name: "no kind", wantErr: true},
 		{name: "negative concurrency", cfg: queue.Config{Kind: distill, Concurrency: -1}, wantErr: true},
 		{name: "a lease that has already expired", cfg: queue.Config{Kind: distill, Lease: -time.Second}, wantErr: true},
-		{name: "no polling floor", cfg: queue.Config{Kind: distill, PollInterval: -time.Second}, wantErr: true},
 		{name: "no attempts", cfg: queue.Config{Kind: distill, MaxAttempts: -1}, wantErr: true},
 		{name: "a cap below the backoff", cfg: queue.Config{Kind: distill, Backoff: time.Minute, MaxBackoff: time.Second}, wantErr: true},
 		{name: "negative retention", cfg: queue.Config{Kind: distill, Retention: -time.Hour}, wantErr: true},

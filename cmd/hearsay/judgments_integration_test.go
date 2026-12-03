@@ -16,9 +16,13 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/kpenfound/hearsay/internal/authorization"
 	"github.com/kpenfound/hearsay/internal/config"
 	"github.com/kpenfound/hearsay/internal/config/configtest"
 	"github.com/kpenfound/hearsay/internal/connector"
+	"github.com/kpenfound/hearsay/internal/control"
+	"github.com/kpenfound/hearsay/internal/control/controltest"
+	"github.com/kpenfound/hearsay/internal/inbox"
 	"github.com/kpenfound/hearsay/internal/l0"
 	"github.com/kpenfound/hearsay/internal/l1"
 	"github.com/kpenfound/hearsay/internal/llm"
@@ -29,13 +33,15 @@ import (
 )
 
 type jevWorld struct {
-	pool   *pgxpool.Pool
-	cfg    *config.Config
-	jev    *ruleJev
-	events []connector.Event
-	docs   []l1.Document
-	probes []string
-	calls  *api.Calls
+	pool          *pgxpool.Pool
+	cfg           *config.Config
+	jev           *ruleJev
+	events        []connector.Event
+	docs          []l1.Document
+	probes        []string
+	calls         *api.Calls
+	backend       inbox.Backend
+	stopAdmission func()
 }
 
 type ruleJev struct {
@@ -132,6 +138,11 @@ func newJevWorld(t *testing.T) *jevWorld {
 	if err != nil {
 		t.Fatal(err)
 	}
+	backend := controltest.Open(t)
+	w.backend = backend
+	w.stopAdmission = controltest.Start(t, backend,
+		controltest.Participant{Name: distiller.Name, Stage: control.Distill},
+		controltest.Participant{Name: assertworker.Name, Stage: control.Assert})
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 2)
 	for _, name := range []string{distiller.Name, assertworker.Name} {
@@ -143,9 +154,9 @@ func newJevWorld(t *testing.T) *jevWorld {
 		w.probes = append(w.probes, "http://"+listener.Addr().String()+"/readyz")
 		go func() {
 			if name == distiller.Name {
-				done <- distiller.Run(ctx, &cfg, distiller.Deps{Pool: pool, LLM: registry, Judgments: judgments, Listener: listener, Pump: distiller.PumpOptions{Interval: 5 * time.Millisecond}, Concurrency: 1})
+				done <- distiller.Run(ctx, &cfg, distiller.Deps{Control: backend, Pool: pool, LLM: registry, Judgments: judgments, Listener: listener, Concurrency: 1})
 			} else {
-				done <- assertworker.Run(ctx, &cfg, assertworker.Deps{Pool: pool, LLM: registry, Judgments: judgments, Listener: listener, Connectors: connectorRegistry(cfg.Repo.Principals, cfg.Repo.Sources)})
+				done <- assertworker.Run(ctx, &cfg, assertworker.Deps{Control: backend, Pool: pool, LLM: registry, Judgments: judgments, Listener: listener, Connectors: connectorRegistry(cfg.Repo.Principals, cfg.Repo.Sources)})
 			}
 		}()
 	}
@@ -158,6 +169,9 @@ func newJevWorld(t *testing.T) *jevWorld {
 		}
 	})
 	if w.calls, err = api.NewCalls(pool, cfg.Repo, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.calls.WithAuthorization(t.Context(), backend); err != nil {
 		t.Fatal(err)
 	}
 	return w
@@ -199,30 +213,41 @@ func (w *jevWorld) readiness(t *testing.T) []llm.JudgmentStatus {
 	client := http.Client{Timeout: time.Second}
 	var out []llm.JudgmentStatus
 	for _, url := range w.probes {
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, url, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var body struct {
-			Status    string
-			Judgments llm.JudgmentStatus
-		}
-		err = json.NewDecoder(resp.Body).Decode(&body)
-		_ = resp.Body.Close()
-		if err != nil || resp.StatusCode != http.StatusOK || body.Status != "ok" {
-			t.Fatalf("readyz %s: %d %+v %v", url, resp.StatusCode, body, err)
-		}
-		out = append(out, body.Judgments)
+		await(t, func() bool {
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, url, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var body struct {
+				Status    string
+				Judgments llm.JudgmentStatus
+			}
+			err = json.NewDecoder(resp.Body).Decode(&body)
+			_ = resp.Body.Close()
+			wantCode, wantStatus := http.StatusOK, "ok"
+			if !body.Judgments.Healthy {
+				wantCode, wantStatus = http.StatusServiceUnavailable, "failed"
+			}
+			if err == nil && resp.StatusCode == http.StatusServiceUnavailable && body.Status == "initializing" && body.Judgments.Healthy {
+				return false
+			}
+			if err != nil || resp.StatusCode != wantCode || body.Status != wantStatus {
+				t.Fatalf("readyz %s: %d %+v %v", url, resp.StatusCode, body, err)
+			}
+			out = append(out, body.Judgments)
+			return true
+		})
 	}
 	return out
 }
 
 func TestJevDecidesTheRunningPipeline(t *testing.T) {
 	w := newJevWorld(t)
+	defer w.recordFailureState(t)
 	w.ingest(t, 0)
 	w.awaitAsserted(t, 0)
 	w.ingest(t, 1)
@@ -258,6 +283,7 @@ func TestJevDecidesTheRunningPipeline(t *testing.T) {
 		}
 	}
 
+	w.quiet(t)
 	before := w.jev.calls()
 	var first []byte
 	for range 2 {
@@ -309,4 +335,43 @@ func TestAJevOutageFailsTheJobUntilItRecovers(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.awaitAsserted(t, 0)
+}
+
+func (w *jevWorld) recordFailureState(t *testing.T) {
+	if !t.Failed() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
+	defer cancel()
+	digest, err := w.cfg.Repo.SecurityDigest()
+	if err != nil {
+		t.Logf("failure security digest: %v", err)
+		return
+	}
+	pending, err := (authorization.Authority{Backend: w.backend, Digest: digest}).Pending(ctx)
+	t.Logf("failure security fences: %+v; error=%v", pending, err)
+	for _, name := range []string{distiller.Name, assertworker.Name} {
+		a, err := control.Read[control.Assignment](ctx, w.backend, control.Assignments, name)
+		t.Logf("failure assignment: version=%d admission=%+v error=%v", a.Version, a.Value, err)
+		c, err := control.Read[control.Completion](ctx, w.backend, control.Completions, a.Value.ID)
+		t.Logf("failure completion: version=%d assignment=%s participant=%s complete=%t code=%s fence=%d error=%v", c.Version, c.Value.AssignmentID, c.Value.Participant, c.Value.Complete, c.Value.Code, c.Value.Fence, err)
+	}
+}
+
+func (w *jevWorld) quiet(t *testing.T) {
+	t.Helper()
+	w.stopAdmission()
+	for _, name := range []string{distiller.Name, assertworker.Name} {
+		a, err := control.Read[control.Assignment](t.Context(), w.backend, control.Assignments, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		await(t, func() bool {
+			c, err := control.Read[control.Completion](t.Context(), w.backend, control.Completions, a.Value.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return c.Version != 0 && c.Value.Complete
+		})
+	}
 }

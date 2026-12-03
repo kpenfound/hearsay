@@ -22,3 +22,6 @@ ingress:
   host: hearsay.example.com
   tls:
     secretName: hearsay-tls
+control:
+  deployment: team
+  existingSecret: hearsay-control

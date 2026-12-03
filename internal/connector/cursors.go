@@ -2,7 +2,10 @@ package connector
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 // BackfillState is where a source's backfill has got to: what the runtime
@@ -26,13 +29,12 @@ type BackfillState struct {
 }
 
 // CursorStore is where the runtime keeps backfill positions. One row per
-// source: a backfill is a walk through one source's history, and two replicas
-// hosting the same source share the walk.
+// source: a backfill is a walk through one source's history with one runtime owner.
 //
 // It lives outside the process because a connector is restarted, scaled and
 // replaced: a position held in one would start every source's history again on
 // every deploy, and history is the expensive half of ingest. The implementation
-// is [github.com/kpenfound/hearsay/internal/l0.BackfillCursors]; a test uses
+// is [LocalCursors] over the durable control boundary; a test uses
 // [MemoryCursors].
 type CursorStore interface {
 	// Load is where the source's backfill had got to. A source that has never
@@ -101,4 +103,12 @@ func (m *MemoryCursors) Saves(source string) []BackfillState {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return append([]BackfillState(nil), m.saves[source]...)
+}
+
+// Validate checks that a cursor can be retained without changing its opaque bytes.
+func (c Cursor) Validate() error {
+	if len(c) > MaxCursorLen || !utf8.ValidString(string(c)) || strings.ContainsRune(string(c), 0) {
+		return fmt.Errorf("invalid durable source cursor")
+	}
+	return nil
 }

@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"slices"
@@ -81,11 +82,11 @@ func MCP(calls *Calls) http.Handler {
 		}
 		var req rpcRequest
 		if bytes.HasPrefix(bytes.TrimSpace(raw), []byte("[")) {
-			writeRPC(w, rpcResponse{ID: json.RawMessage("null"), Error: &rpcError{rpcInvalidRequest, "batches are not supported"}})
+			_ = writeRPC(w, rpcResponse{ID: json.RawMessage("null"), Error: &rpcError{rpcInvalidRequest, "batches are not supported"}})
 			return
 		}
 		if err := json.Unmarshal(raw, &req); err != nil {
-			writeRPC(w, rpcResponse{ID: json.RawMessage("null"), Error: &rpcError{rpcParseError, "the body is not a JSON-RPC message"}})
+			_ = writeRPC(w, rpcResponse{ID: json.RawMessage("null"), Error: &rpcError{rpcParseError, "the body is not a JSON-RPC message"}})
 			return
 		}
 		if len(req.ID) == 0 {
@@ -123,26 +124,36 @@ func MCP(calls *Calls) http.Handler {
 				resp.Error = &rpcError{rpcInvalidParams, "tools/call takes a name and arguments"}
 				break
 			}
-			body, err := calls.Call(r.Context(), caller, params.Name, params.Arguments)
+			err := calls.Deliver(r.Context(), caller, params.Name, params.Arguments, func(body []byte) error {
+				resp.Result = ToolResult{Content: []ToolContent{{Type: "text", Text: string(body)}}}
+				if err := writeRPC(w, resp); err != nil {
+					return err
+				}
+				return flushResponse(w)
+			})
+			if errors.Is(err, errDelivery) {
+				return
+			}
 			if err != nil {
 				resp.Result = ToolResult{Content: []ToolContent{{Type: "text", Text: string(ErrorBody(asError(err)))}}, IsError: true}
 				break
 			}
-			resp.Result = ToolResult{Content: []ToolContent{{Type: "text", Text: string(body)}}}
+			return
 		default:
 			resp.Error = &rpcError{rpcMethodNotFound, "no such method"}
 		}
-		writeRPC(w, resp)
+		_ = writeRPC(w, resp)
 	})
 }
 
-func writeRPC(w http.ResponseWriter, resp rpcResponse) {
+func writeRPC(w http.ResponseWriter, resp rpcResponse) error {
 	resp.JSONRPC = "2.0"
 	body, err := json.Marshal(resp)
 	if err != nil {
 		http.Error(w, "encoding the response failed", http.StatusInternalServerError)
-		return
+		return err
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_, _ = w.Write(body)
+	_, err = w.Write(body)
+	return err
 }

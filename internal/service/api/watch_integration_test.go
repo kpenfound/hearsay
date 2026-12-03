@@ -21,6 +21,7 @@ import (
 
 	"github.com/kpenfound/hearsay/internal/config"
 	"github.com/kpenfound/hearsay/internal/connector"
+	"github.com/kpenfound/hearsay/internal/control/controltest"
 	"github.com/kpenfound/hearsay/internal/db"
 	"github.com/kpenfound/hearsay/internal/db/dbtest"
 	"github.com/kpenfound/hearsay/internal/l0"
@@ -37,12 +38,16 @@ const watchWait = 300 * time.Millisecond
 type watchWorld struct {
 	src, repo, engine, other string
 	pool                     *pgxpool.Pool
+	activity                 *dbtest.Activity
 	calls                    *api.Calls
 	events                   *l0.Store
 	docs                     *l1.Store
 	principals               []principal.Principal
 	client
-	hour int
+	hour            int
+	watchGeneration uint64
+	watchAssignment uint64
+	watchFence      uint64
 }
 
 var (
@@ -53,11 +58,22 @@ var (
 )
 
 func newWatchWorld(t *testing.T) *watchWorld {
+	return newWatchWorldWith(t, nil)
+}
+
+func newWatchWorldWith(t *testing.T, configure func(*watchWorld)) *watchWorld {
 	t.Helper()
-	pool := dbtest.Scratch(t, "watch")
-	var err error
+	base := dbtest.Scratch(t, "watch")
+	cfg := base.Config()
+	activity := &dbtest.Activity{}
+	activity.Instrument(cfg)
+	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
 	w := &watchWorld{src: "w", repo: "code:acme/w", engine: "code:acme/w:engine", other: "code:acme/other",
-		pool: pool, events: l0.New(pool), docs: l1.New(pool), client: client{credential: reachCredential}}
+		pool: pool, activity: activity, events: l0.New(pool), docs: l1.New(pool), client: client{credential: reachCredential}}
 	graph := l2.New(pool)
 	for _, e := range []l2.Entity{
 		{ID: w.repo, Type: l2.TypeProject, Name: "watch-repo", Origin: l2.OriginConfig},
@@ -85,11 +101,15 @@ func newWatchWorld(t *testing.T) *watchWorld {
 		w.principals[i].TokenEnv = env
 		t.Setenv(env, "reach-"+w.principals[i].ID+"-credential")
 	}
-	w.calls, err = api.NewCalls(pool, config.Repo{Principals: w.principals}, nil)
+	w.calls, err = trustedCalls(t, pool, config.Repo{Principals: w.principals}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	w.calls.WithWatch(watchWait, 20*time.Millisecond)
+	if configure != nil {
+		configure(w)
+	}
+	w.runProjections(t)
 	w.server = httptest.NewServer(api.Handler(w.calls, pool))
 	t.Cleanup(w.server.Close)
 	return w
@@ -153,11 +173,12 @@ func (w *watchWorld) pumped(t *testing.T) {
 
 func (w *watchWorld) watch(t *testing.T, caller api.Caller, args map[string]any) api.Watched {
 	t.Helper()
+	w.publish(t)
 	overHTTP, overMCP := w.both(t, caller, "watch", args)
 	if overHTTP.status != http.StatusOK || overMCP.isError {
 		t.Fatalf("watch(%v) for %+v: HTTP %d %s, MCP isError=%v %s", args, caller, overHTTP.status, overHTTP.body, overMCP.isError, overMCP.body)
 	}
-	if overHTTP.body != overMCP.body {
+	if !sameWatchAnswer(t, overHTTP, overMCP) {
 		t.Fatalf("watch(%v) for %+v differs:\nHTTP %s\nMCP  %s", args, caller, overHTTP.body, overMCP.body)
 	}
 	if strings.Contains(overHTTP.body, "private words") {
@@ -200,6 +221,17 @@ func TestWatchDeliversAnEventOnceItIsDistilled(t *testing.T) {
 	}
 
 	doc := w.distil(t, w.src, "acme/w#1", []string{w.engine}, openACL, ev)
+	jobs, err := queue.New(w.pool, queue.Config{Kind: distiller.JobKind()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := jobs.Claim(t.Context())
+	if err != nil || len(claimed) != 1 {
+		t.Fatalf("claim distillation = %v, %v", claimed, err)
+	}
+	if _, err := jobs.Complete(t.Context(), claimed[0]); err != nil {
+		t.Fatal(err)
+	}
 	got := w.watch(t, kyle, args)
 	want := []api.Notification{{Event: ev, Kind: connector.KindIssue, Source: w.src, Time: day.Add(2 * time.Hour), Document: doc}}
 	if len(got.Notifications) != 1 || got.Notifications[0].Event != want[0].Event || got.Notifications[0].Kind != want[0].Kind ||
@@ -435,7 +467,7 @@ func TestWatchWaitsThenReturnsEmpty(t *testing.T) {
 	}
 	defer pool.Close()
 	read := make(chan struct{}, 1)
-	calls, err := api.NewCalls(feedReadSignal{DB: pool, read: read}, config.Repo{Principals: w.principals}, nil)
+	calls, err := trustedCalls(t, feedReadSignal{DB: pool, read: read}, config.Repo{Principals: w.principals}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -531,7 +563,7 @@ func TestAWaitingWatchEndsWhenTheServerStops(t *testing.T) {
 	defer cancel()
 	stopped := make(chan error, 1)
 	go func() {
-		stopped <- api.Run(ctx, &config.Config{Repo: config.Repo{Principals: w.principals}}, api.Deps{Pool: pool, Listener: listener})
+		stopped <- api.Run(ctx, &config.Config{Repo: config.Repo{Principals: w.principals}}, api.Deps{Control: controltest.Open(t), Pool: pool, Listener: listener})
 	}()
 	answered := make(chan string, 1)
 	go func() {

@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/kpenfound/hearsay/internal/db"
 )
 
 // HoldPoll is how often [Client.Hold] looks again for the jobs it waits
@@ -67,7 +69,7 @@ func (c *Client) hold(ctx context.Context, req Request) (Job, []int64, error) {
 	fail := func(err error) error {
 		return fmt.Errorf("holding %s key %q: %w", c.cfg.Kind.Name, req.SerialKey, err)
 	}
-	tx, err := c.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	tx, err := db.Begin(ctx, c.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return Job{}, nil, fail(err)
 	}

@@ -11,16 +11,18 @@ import (
 
 	"github.com/kpenfound/hearsay/internal/connector"
 	"github.com/kpenfound/hearsay/internal/connector/push"
+	"github.com/kpenfound/hearsay/internal/inbox"
 	"github.com/kpenfound/hearsay/internal/telemetry"
 )
 
-// Accepted is the response to a message that was stored or already held.
+// Accepted describes durable queued acceptance or an explicit synchronous write.
 type Accepted struct {
-	EventID string  `json:"event_id"`
-	Status  Outcome `json:"status"`
+	EventID string         `json:"event_id,omitempty"`
+	Status  Outcome        `json:"status"`
+	Receipt *inbox.Receipt `json:"receipt,omitempty"`
 }
 
-// Refusal is the body of every response that is not 202.
+// Refusal is the body of a refused ingestion or receipt request.
 type Refusal struct {
 	Error  string `json:"error,omitempty"`
 	Code   string `json:"code"`
@@ -42,10 +44,14 @@ const (
 // the source allows. Authentication and the agent's permission precede the
 // body, and the whole request is validated before anything is stored.
 func (c *Connector) Handler(sink connector.Sink) http.Handler {
+	return c.handler(sink, nil)
+}
+
+func (c *Connector) handler(sink connector.Sink, queue connector.Acceptance) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		log := telemetry.Logger(ctx)
-		if r.Method != http.MethodPost {
+		if r.Method != http.MethodPost && (queue == nil || !isReceipt(r, c.source)) {
 			w.Header().Set("Allow", http.MethodPost)
 			respond(w, http.StatusMethodNotAllowed, Refusal{Error: "messages are POSTed", Code: CodeMethod})
 			return
@@ -64,6 +70,15 @@ func (c *Connector) Handler(sink connector.Sink) http.Handler {
 			return
 		}
 
+		if queue != nil && r.URL.Path != connector.HookPath(c.source) && !isReceipt(r, c.source) {
+			respond(w, http.StatusNotFound, Refusal{Error: "route not found", Code: "not_found"})
+			return
+		}
+		if queue != nil && isReceipt(r, c.source) {
+			c.receipt(w, r, queue, agent)
+			return
+		}
+
 		var req Request
 		if status, refusal := readRequest(w, r, &req); status != 0 {
 			respond(w, status, refusal)
@@ -73,6 +88,11 @@ func (c *Connector) Handler(sink connector.Sink) http.Handler {
 			log.WarnContext(ctx, "conversation message refused", "source", c.source, "agent", agent)
 			status, code := statusOf(err)
 			respond(w, status, Refusal{Error: err.Error(), Code: code})
+			return
+		}
+
+		if queue != nil {
+			c.enqueue(w, r, queue, agent, req)
 			return
 		}
 

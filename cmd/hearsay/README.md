@@ -11,6 +11,9 @@ The one binary Hearsay ships. Each process is a subcommand of it.
 | `hearsay all` | All four in one process. Local development only. |
 | `hearsay init [--github-repo owner/name]... [--discord-guild id --discord-channel id...] [--slack-workspace id --slack-channel id...] [--drive-folder id]... [--force]` | Write a new team's single-file `hearsay.yaml` and a mode-0600 env file for its secrets. Prompts on a terminal; every prompt has a flag. No database. |
 | `hearsay config validate [path]` | Check a configuration repository. Prints every problem, with file and line. |
+| `hearsay window-status` | Read local processing progress, cutoff, backlog, failure, overrun and completed generation age through private control. No database connection. |
+| `hearsay reconfigure --previous-config <path> --config <path> --services-stopped [--source name]...` | Move the stopped owner's retained inbox to another configuration, keeping accepted work and security obligations. |
+| `hearsay diagnose database` | Connect to Postgres on purpose and verify the schema. |
 | `hearsay migrate up\|status\|up-to <n>\|down` | Schema migrations, then exit. `down` refuses without `--i-know`. |
 | `hearsay l0 list\|get <id>\|count\|tail` | Inspect the L0 event store. Read-only. |
 | `hearsay identities list [--json\|--yaml]` | List unresolved source identities and suggest principal mappings. Read-only. |
@@ -161,6 +164,12 @@ candidates and pins, and the gestures in force the events made, which deleting
 them takes out of force. `--json` prints the same walk as a JSON object. The
 preview is the default and writes nothing.
 
+`--apply` also requires the private durable owner. Supply the client control
+settings (`--control-url`, `--deployment`, `--control-token-env`) used by the
+serving deployment. The command fences serving before Postgres deletion, and
+refuses unavailable or mismatched trust. The fence remains until the deletion
+lifecycle establishes safe local and authoritative completion.
+
 `--apply` deletes, and needs `--config` and `--principal <human-id>`, a human
 principal in that configuration. A missing flag, an unknown id or an agent is
 refused before the database is opened, and `--principal` without `--apply` is
@@ -229,8 +238,10 @@ this package has no reload path to maintain.
 `hearsay distiller` serves `/healthz` and `/readyz` on `--listen` (default
 `:8082`, environment `HEARSAY_DISTILLER_LISTEN`). `hearsay assert-worker`
 serves the same paths on `--listen` (default `:8083`, environment
-`HEARSAY_ASSERT_WORKER_LISTEN`). Both use the API's database and schema
-readiness response. `hearsay all` runs these listeners too; move them with
+`HEARSAY_ASSERT_WORKER_LISTEN`). Both use local initialization, private storage/control and last-known
+processing/judgment status for readiness. A worker with no model tier is alive
+but unready. Routine probes never query Postgres. `hearsay all` runs these
+listeners too; move them with
 `--distiller-listen` and `--assert-worker-listen`.
 
 **Belongs here:** flag parsing, building config and dependencies, and calling
@@ -240,3 +251,41 @@ level down, where it can be tested without a process.
 
 The subcommand names are a contract with the Dagger module and the deployment
 manifests. Renaming one is a breaking change, not a tidy-up.
+
+## Private durable control
+
+`connectors` owns retained inbox storage and a separate private listener;
+`api`, `distiller` and `assert-worker` use authenticated private clients.
+`all` opens one owner and shares its interfaces in process. These services take
+`--deployment` and a private service credential through `--control-token-env`
+(default `HEARSAY_CONTROL_TOKEN`). The owner requires `--data-dir` naming an
+existing retained writable directory and `--data-retained`. Clients take
+`--control-url` and refuse a data directory. Source-sharded connectors use
+`--control-mode client`; only one connectors process may own the store.
+
+`--control-listen` defaults to loopback port 8084 and must stay separate from
+public webhooks, API routes and probes. The full flag/environment table, storage
+limits, retention and setup requirements are in
+[durable owner configuration](../../docs/config.md#durable-owner-and-private-clients).
+
+`hearsay diagnose database --database-url "$HEARSAY_DATABASE_URL" --timeout 10s`
+intentionally connects to Postgres and verifies the schema. Success prints JSON
+with content-free connection/operation counters; database or schema failure exits
+with an error. This is an operator diagnostic, not a readiness command. Deployed
+services validate the schema at startup and never migrate it; run `hearsay migrate
+up` separately before rollout. Development `all` remains the migration exception.
+
+`hearsay reconfigure` takes the owner's storage flags, the database URL and both
+configurations, and prints one JSON object. It refuses while an owner holds the
+storage and while a source the next configuration cannot settle has retained work.
+[docs/deploy.md](../../docs/deploy.md#changing-configuration) has the procedure,
+what the move keeps and how to roll it back.
+
+`hearsay window-status --config ./config --deployment <deployment> --control-url http://<private-owner>:8084` prints JSON through the authenticated private
+boundary. Supply the same private credential environment and loaded configuration
+as the services. Durations are nanoseconds; completion timestamps are UTC.
+The owner runs the common schedule at :00, :15, :30 and :45 each hour.
+An active or failed window retains its cutoff until completion; status exposes
+its stage, retry time and overrun. The most recent completed generation can be
+older than 15 minutes. Status does not query Postgres or diagnose its current
+reachability.

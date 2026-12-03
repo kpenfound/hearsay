@@ -2171,3 +2171,9 @@ func TestBoundedPathsAreTheSameEventFromEveryRead(t *testing.T) {
 		})
 	}
 }
+
+func TestDurableRuntimeBackfillRecovery(t *testing.T) {
+	gh := newFakeGitHub(t)
+	src := newSource(t, gh, sourceID, nil)
+	connectortest.BackfillRecovery(t, src, github.Factory, len(wantBackfill))
+}

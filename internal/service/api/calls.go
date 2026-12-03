@@ -18,10 +18,13 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/kpenfound/hearsay/internal/authorization"
 	"github.com/kpenfound/hearsay/internal/bundle"
 	"github.com/kpenfound/hearsay/internal/config"
 	"github.com/kpenfound/hearsay/internal/connector"
 	"github.com/kpenfound/hearsay/internal/connector/agent"
+	"github.com/kpenfound/hearsay/internal/connector/ingress"
+	"github.com/kpenfound/hearsay/internal/inbox"
 	"github.com/kpenfound/hearsay/internal/l0"
 	"github.com/kpenfound/hearsay/internal/l1"
 	"github.com/kpenfound/hearsay/internal/l2"
@@ -98,22 +101,24 @@ type Tool struct {
 // interface serves verbatim. That is what makes the same request over MCP and
 // HTTP byte-identical — there is one encoding, and it happens here.
 type Calls struct {
-	db                   DB
-	docs                 *l1.Store
-	events               *l0.Store
-	graph                *l2.Store
-	pool                 *pgxpool.Pool
-	repo                 config.Repo
-	authority            config.Authority
-	assembler            *bundle.Assembler
-	cache                *bundleCache
-	resolver             *principal.Resolver
-	auth                 *authenticator
-	embedder             l1.Embedder
-	sessionSources       []string
-	watchWait, watchPoll time.Duration
-	stopping             chan struct{}
-	stopOnce             sync.Once
+	security       *authorization.Authority
+	db             DB
+	docs           *l1.Store
+	events         *l0.Store
+	graph          *l2.Store
+	pool           *pgxpool.Pool
+	repo           config.Repo
+	authority      config.Authority
+	assembler      *bundle.Assembler
+	cache          *readCache
+	watches        *watchCache
+	resolver       *principal.Resolver
+	auth           *authenticator
+	embedder       l1.Embedder
+	sessionSources []string
+	watchWait      time.Duration
+	stopping       chan struct{}
+	stopOnce       sync.Once
 }
 
 // DB is what the call layer runs on: a pool, in whose transactions `assert`
@@ -151,14 +156,14 @@ func NewCalls(q DB, repo config.Repo, embedder l1.Embedder) (*Calls, error) {
 		events:         l0.New(q),
 		graph:          graph,
 		assembler:      bundle.New(q).WithDirectiveSources(repo, resolver).WithAuthority(repo.Authority),
-		cache:          newBundleCache(),
+		cache:          newReadCache(),
+		watches:        newWatchCache(),
 		authority:      repo.Authority,
 		resolver:       resolver,
 		auth:           auth,
 		embedder:       embedder,
 		sessionSources: sessionSources,
 		watchWait:      DefaultWatchWait,
-		watchPoll:      DefaultWatchPoll,
 		stopping:       make(chan struct{}),
 	}, nil
 }
@@ -166,7 +171,7 @@ func NewCalls(q DB, repo config.Repo, embedder l1.Embedder) (*Calls, error) {
 // WithBudget sets the bundle budget, in estimated tokens.
 func (c *Calls) WithBudget(tokens int) {
 	c.assembler = c.assembler.WithBudget(tokens)
-	c.cache = newBundleCache()
+	c.cache = newReadCache()
 }
 
 type call struct {
@@ -191,7 +196,7 @@ var calls = []call{
 		schema(`{"query":{"type":"string"},"scope":{"type":"string","description":"an entity id to search within"},"limit":{"type":"integer"},"since":{"type":"string","description":"RFC 3339: only documents last active at or after this time"},"until":{"type":"string","description":"RFC 3339: only documents created before this time"}}`, "query")}, search},
 	{Tool{"traverse", "Traverse typed graph edges, returning ids plus one line per node. Follows the topic ledger and is access-filtered at every hop. Continue with get_bundle for an entity briefing, stance_history for a topic's positions and provenance, or get_l1 for a document. Principals are terminal; L0 is excluded.",
 		schema(`{"start":{"type":"array","minItems":1,"maxItems":10,"items":{"type":"object","properties":{"type":{"type":"string","enum":["entity","topic","stance","document"]},"id":{"type":"string"}},"required":["type","id"],"additionalProperties":false}},"steps":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"object","properties":{"edge":{"type":"string","enum":["part_of","has_part","topics","about","documents","scope","anchors","owners","stances","topic","evidence","cited_by","supersedes","superseded_by","author","participants"]},"depth":{"type":"string","description":"n or m..n, default 1; at most 6 on part_of, has_part, supersedes, superseded_by"},"where":{"type":"object","description":"Target filters: entity type/state; document kind/class/state/since; topic tier/since; stance current/since. since is RFC3339; current is boolean; other values are strings."}},"required":["edge"],"additionalProperties":false}},"limit":{"type":"integer","minimum":1,"maximum":200,"default":50}}`, "start", "steps")}, traverse},
-	{Tool{"watch", "Long-poll for new events on a scope: the L0 events after the cursor whose L1 documents are about the scope or an entity under it, oldest first, once they are distilled. The debounce can add up to the maximum delay before a document's distillation becomes due, on top of worker poll and distillation time. A notification is an event id, kind, source, time and document id, and no content. With none to return it waits up to 25 seconds and returns an empty list. Pass the returned cursor as after next time; omit after to start from now. An agent needs class orchestrator or above.",
+	{Tool{"watch", "Long-poll for new events on a scope: the L0 events after the cursor whose L1 documents are about the scope or an entity under it, oldest first, from the latest completed processing window. Notifications wait for successful distillation and generation publication; a delayed or failed window can increase their age. A notification is an event id, kind, source, time and document id, and no content. With none to return it waits up to 25 seconds and returns an empty list. Pass the returned cursor as after next time; omit after to start from now. Restart or evicted history uses authoritative catch-up through the completed feed boundary. An agent needs class orchestrator or above.",
 		schema(`{"scope":{"type":"string","description":"the entity id to watch"},"filter":{"type":"object","properties":{"kinds":{"type":"array","items":{"type":"string"}},"sources":{"type":"array","items":{"type":"string"}}},"additionalProperties":false,"description":"only these event kinds and sources; an empty list is every one"},"after":{"type":"string","description":"the cursor the previous watch returned"}}`, "scope")}, watch},
 	{Tool{"assert", "Propose a position on an existing topic, citing the L1 documents it rests on. Only an agent of class worker or above may; the stance is appended by the assertion worker, ranks as class agent and does not ratify on its own under the default authority policy. Returns the id of the L0 assertion event; repeating a request returns the same id and writes nothing more.",
 		schema(`{"topic":{"type":"string","description":"an existing topic id, from a bundle's topic_id"},"position":{"type":"string","description":"the position, at most 2000 bytes"},"evidence":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":32,"description":"L1 document ids the position rests on; the caller must be able to read every one"}}`, "topic", "position", "evidence")}, assertStance},
@@ -215,13 +220,68 @@ func Tools() []Tool {
 }
 
 // Call runs one call for a caller and returns what every interface serves. A
-// failure is always an [*Error].
+// failure is always an [*Error]. Protected calls require WithAuthorization.
 func (c *Calls) Call(ctx context.Context, caller Caller, name string, args json.RawMessage) ([]byte, error) {
 	i := slices.IndexFunc(calls, func(k call) bool { return k.tool.Name == name })
 	if i < 0 {
 		return nil, fail(http.StatusNotFound, "no such call %q", name)
 	}
+	if c.security == nil {
+		return nil, errAuthority
+	}
+	var stamp authorization.Stamp
+	if c.security != nil && name != "delete" {
+		var err error
+		stamp, err = c.security.Snapshot(ctx)
+		if err != nil {
+			return nil, errAuthority
+		}
+	}
+	if name == "delete" {
+		var err error
+		stamp, err = c.security.DeletionStamp(ctx)
+		if err != nil {
+			return nil, errAuthority
+		}
+		if caller.Session != "" {
+			if _, err := c.security.Snapshot(ctx); err != nil {
+				return nil, errAuthority
+			}
+		}
+	}
+	marker, ok := ctx.Value(responseKey{}).(*responseStamp)
+	if !ok {
+		marker = &responseStamp{}
+		ctx = context.WithValue(ctx, responseKey{}, marker)
+	}
+	marker.stamp = stamp
+	if name == "watch" {
+		return c.callWatch(ctx, caller, args, stamp)
+	}
+	evaluation, refreshing := ctx.Value(readEvaluationKey{}).(*readEvaluation)
+	if !refreshing {
+		evaluation = &readEvaluation{}
+		ctx = context.WithValue(ctx, readEvaluationKey{}, evaluation)
+	}
+	c.cache.mu.Lock()
+	reusable := c.cache.enabled && !refreshing && (name == "get_bundle" || isHandleCall(name))
+	c.cache.mu.Unlock()
+	var request readRequest
+	var key string
+	var generation readVersion
+	if reusable {
+		var body []byte
+		var err error
+		request, key, generation, body, err = c.reusableRead(ctx, caller, name, args, stamp)
+		if err != nil || body != nil {
+			return body, err
+		}
+		evaluation.deferAudit = true
+	}
 	reader, err := c.readerFor(ctx, caller)
+	if errors.Is(context.Cause(ctx), authorization.ErrUnsafe) {
+		return nil, errAuthority
+	}
 	if err != nil {
 		var e *Error
 		if errors.As(err, &e) {
@@ -241,10 +301,12 @@ func (c *Calls) Call(ctx context.Context, caller Caller, name string, args json.
 		args = json.RawMessage(`{}`)
 	}
 	result, err := calls[i].run(ctx, c, caller, reader, args)
+	if errors.Is(context.Cause(ctx), authorization.ErrUnsafe) {
+		return nil, errAuthority
+	}
 	if caller.Session != "" && isHandleCall(name) {
 		if auditErr := c.auditHandle(ctx, caller, reader, name, args, result, err); auditErr != nil {
-			telemetry.Logger(ctx).ErrorContext(ctx, "handle audit failed", "call", name, "error", auditErr)
-			return nil, errInternal
+			return nil, auditRefusal(ctx, name, auditErr)
 		}
 	}
 	if err != nil {
@@ -255,13 +317,47 @@ func (c *Calls) Call(ctx context.Context, caller Caller, name string, args json.
 		telemetry.Logger(ctx).ErrorContext(ctx, "call failed", "call", name, "principal", caller.Principal, "agent", caller.Agent, "error", err)
 		return nil, errInternal
 	}
-	if raw, ok := result.([]byte); ok {
-		return raw, nil
+	if name == "decide" {
+		if err := c.invalidateContent(ctx); err != nil {
+			return nil, errInternal
+		}
+		c.cache.clear(true)
 	}
-	body, err := json.Marshal(result)
+	if name == "delete" {
+		current, err := c.security.DeletionStamp(ctx)
+		if err != nil || current != marker.stamp {
+			return nil, errAuthority
+		}
+	}
+	if c.security != nil && name != "delete" {
+		current, err := c.security.Snapshot(ctx)
+		if err != nil || current != stamp {
+			return nil, errAuthority
+		}
+		if marker, ok := ctx.Value(responseKey{}).(*responseStamp); ok {
+			marker.stamp = stamp
+		}
+	}
+	body, raw := result.([]byte)
+	if !raw {
+		body, err = json.Marshal(result)
+	}
 	if err != nil {
 		telemetry.Logger(ctx).ErrorContext(ctx, "encoding a result failed", "call", name, "error", err)
 		return nil, errInternal
+	}
+	if reusable {
+		served, err := readFreshness(body, generation.publication, true)
+		if err != nil {
+			return nil, errInternal
+		}
+		if err := c.commitReadAudit(ctx, caller, evaluation.audit, served); err != nil {
+			return nil, auditRefusal(ctx, name, err)
+		}
+		if err := c.retainRead(ctx, readEntry{key: key, request: request, body: body, audit: evaluation.audit, stamp: stamp, fresh: true}, generation); err != nil {
+			return nil, err
+		}
+		return served, nil
 	}
 	return body, nil
 }
@@ -330,31 +426,18 @@ func getBundle(ctx context.Context, c *Calls, caller Caller, reader l1.Reader, r
 	if err := required("scope", args.Scope); err != nil {
 		return nil, err
 	}
-	var revision int64
-	if err := c.db.QueryRow(ctx, `SELECT count(*) FROM bundle_changes`).Scan(&revision); err != nil {
-		return nil, fmt.Errorf("reading bundle watermark: %w", err)
-	}
-	key := bundleKey{args.Scope, caller.Principal, caller.Agent, args.Directive, reachKey(reader), revision}
-	entry, hit := c.cache.get(key)
-	if !hit {
-		b, report, err := c.assembler.AssembleForEvent(ctx, reader, args.Scope, args.Directive)
-		if err != nil {
-			return nil, err
-		}
-		body, err := bundle.Encode(b)
-		if err != nil {
-			return nil, err
-		}
-		entry = bundleValue{key: key, body: body, report: report}
-	}
-
-	if err := c.audit(ctx, caller, reader, args.Scope, entry.body, entry.report); err != nil {
+	b, report, err := c.assembler.AssembleForEvent(ctx, reader, args.Scope, args.Directive)
+	if err != nil {
 		return nil, err
 	}
-	if !hit {
-		c.cache.put(entry)
+	body, err := bundle.Encode(b)
+	if err != nil {
+		return nil, err
 	}
-	return entry.body, nil
+	if err := c.audit(ctx, caller, reader, args.Scope, body, report); err != nil {
+		return nil, err
+	}
+	return body, nil
 }
 
 // AuditRecord is what an audit event's payload.native holds. Bundle audits
@@ -515,10 +598,28 @@ func (c *Calls) auditHandle(ctx context.Context, caller Caller, reader l1.Reader
 	return c.appendAudit(ctx, caller, record)
 }
 
+func auditRefusal(ctx context.Context, name string, err error) *Error {
+	if errors.Is(err, authorization.ErrUnsafe) || errors.Is(err, errAuthority) {
+		return errAuthority
+	}
+	telemetry.Logger(ctx).ErrorContext(ctx, "auditing a read failed", "call", name, "error", err)
+	return errInternal
+}
+
 func (c *Calls) appendAudit(ctx context.Context, caller Caller, audit AuditRecord) error {
 	record, err := json.Marshal(audit)
 	if err != nil {
 		return fmt.Errorf("encoding the audit record: %w", err)
+	}
+	if evaluation, ok := ctx.Value(readEvaluationKey{}).(*readEvaluation); ok {
+		evaluation.audit = record
+		if evaluation.refresh || (evaluation.deferAudit && audit.Status == 0) {
+			return nil
+		}
+	}
+	marker, ok := ctx.Value(responseKey{}).(*responseStamp)
+	if !ok || marker.stamp == (authorization.Stamp{}) {
+		return errAuthority
 	}
 	author := connector.Identity{Source: AuditSource, Kind: connector.IdentityUser, NativeID: caller.Principal}
 	participants := []connector.Participant(nil)
@@ -546,11 +647,20 @@ func (c *Calls) appendAudit(ctx context.Context, caller Caller, audit AuditRecor
 
 		ACL: connector.ACL{{Kind: connector.ACLIdentity, Source: AuditSource, NativeID: caller.Principal}},
 	}
-	appended, err := c.events.Append(ctx, ev)
+	payload, err := json.Marshal(ev)
+	if err != nil {
+		return fmt.Errorf("encoding audit event: %w", err)
+	}
+	owner := ingress.Owner(AuditSource, caller.Principal)
+	envelope, err := json.Marshal(ingress.Envelope{Source: AuditSource, Caller: caller.Principal, Kind: "audit.event", Identity: artifact, Payload: payload})
+	if err != nil {
+		return fmt.Errorf("encoding queued audit: %w", err)
+	}
+	appended, err := c.security.AppendAuditAt(ctx, marker.stamp, inbox.AppendRequest{Kind: "audit.event", Owner: owner, Identity: artifact, Payload: envelope})
 	if err != nil {
 		return fmt.Errorf("writing the audit event: %w", err)
 	}
-	telemetry.Logger(ctx).DebugContext(ctx, "call audited", "audit_event", appended.ID, "call", audit.Call,
+	telemetry.Logger(ctx).DebugContext(ctx, "call audited", "audit_receipt", appended.ID, "call", audit.Call,
 		"scope", audit.Scope, "principal", caller.Principal, "agent", caller.Agent)
 	return nil
 }

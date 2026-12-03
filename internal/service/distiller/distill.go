@@ -175,7 +175,7 @@ func (d *Distiller) settled(ctx context.Context, docID string) error {
 	if err != nil {
 		redistilled, deleted = nil, redistilled
 	}
-	return pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+	return queue.InJobTransaction(ctx, d.pool, func(tx pgx.Tx) error {
 		return rebuilt(ctx, tx, redistilled, deleted)
 	})
 }
@@ -435,7 +435,7 @@ func (d *Distiller) distillChatWindow(ctx context.Context, result Result, source
 
 func (d *Distiller) deleteConversation(ctx context.Context, source, artifact, docID string) (bool, error) {
 	var deleted bool
-	err := pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+	err := queue.InJobTransaction(ctx, d.pool, func(tx pgx.Tx) error {
 		var err error
 		deleted, err = l1.New(tx).Delete(ctx, docID)
 		if err != nil {
@@ -543,7 +543,7 @@ func (d *Distiller) distillWikiSections(ctx context.Context, result Result, root
 	for i, section := range sections {
 		ids[i] = section.ID
 	}
-	err = pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+	err = queue.InJobTransaction(ctx, d.pool, func(tx pgx.Tx) error {
 		batch := make([]*outcomeRun, 0, len(runs))
 		for _, run := range runs {
 			batch = append(batch, run)
@@ -644,7 +644,7 @@ func (d *Distiller) writeDocument(ctx context.Context, result Result, source, ar
 		return Result{}, err
 	}
 
-	err = pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+	err = queue.InJobTransaction(ctx, d.pool, func(tx pgx.Tx) error {
 		if err := commitOutcomes(ctx, tx, runs...); err != nil {
 			return err
 		}
@@ -852,7 +852,7 @@ func (d *Distiller) distillDecision(ctx context.Context, result Result, root con
 		return Result{}, fmt.Errorf("building %s: %w", result.DocID, err)
 	}
 
-	err = pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+	err = queue.InJobTransaction(ctx, d.pool, func(tx pgx.Tx) error {
 		current, err := l0.New(tx).Current(ctx, l0.ListOptions{Filter: l0.Filter{Source: root.Source, Artifact: root.Payload.Artifact}, Limit: 1})
 		if err != nil {
 			return fmt.Errorf("re-reading %s: %w", result.DocID, err)

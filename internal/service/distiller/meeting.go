@@ -16,6 +16,7 @@ import (
 	"github.com/kpenfound/hearsay/internal/l1"
 	"github.com/kpenfound/hearsay/internal/l2"
 	"github.com/kpenfound/hearsay/internal/llm"
+	"github.com/kpenfound/hearsay/internal/queue"
 )
 
 const maxMeetingSegments = 64
@@ -117,7 +118,7 @@ func (d *Distiller) distillMeeting(ctx context.Context, result Result, root conn
 	for i, segment := range segments {
 		ids[i] = segment.ID
 	}
-	err = pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+	err = queue.InJobTransaction(ctx, d.pool, func(tx pgx.Tx) error {
 		batch := make([]*outcomeRun, 0, len(runs))
 		for _, run := range runs {
 			batch = append(batch, run)

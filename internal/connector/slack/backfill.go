@@ -258,6 +258,7 @@ func (c *Connector) Resync(ctx context.Context, sink connector.Sink, container s
 			}
 			ev.Payload.Revision = &connector.Revision{Token: token, EditedAt: editedAt}
 			ev.NativeID = ev.Payload.Artifact + "@" + token
+			ev.ID = connector.EventID(ev.Source, ev.NativeID)
 			if err := c.emit(ctx, sink, ev); err != nil {
 				return connector.BackfillResult{}, err
 			}

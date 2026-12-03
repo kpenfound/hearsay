@@ -19,10 +19,10 @@
 //
 // Repos and touches may name only configured source ids. Projects with repos
 // defer access to those containers; projects without repos are private to their
-// poster and author. Children inherit the project's current list. A project
-// post finishes only after reconciling every live child's list. Poll performs
-// the same reconciliation on the runtime's immediate startup pass and retries
-// it on subsequent passes; no cursor or in-memory debt survives a restart.
+// poster and author. Children inherit the project's current list during
+// replay. A project's receipt commits after reconciling every live child's
+// list. Poll repairs propagation during admitted source work by comparing
+// authoritative lists, so an interrupted pass needs no in-memory debt.
 //
 // Run only one connectors process per source, as the shipped deployments do.
 // Posts and reconciliation share a per-project process lock. Multiple replicas

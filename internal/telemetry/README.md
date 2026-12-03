@@ -28,3 +28,11 @@ them. Use the standard field names (`scope`, `source`, `job_kind`,
 - The scrub runs before `text` is written, not before it is logged, so logging a
   pre-scrub value at `debug` in the distiller is the specific mistake to watch
   for.
+
+Database activity is accounted by `internal/db.Activity` without logging queries
+or their arguments. Local readiness exposes cumulative counts and current socket
+counts. `db.WithWake` applies bounded reason labels (`startup`, `ingestion`,
+`distillation`, `assertion`, `housekeeping`, `projection`, `demand`, `diagnostic`)
+to work contexts; explicit operator diagnostics use `diagnostic`. Capture deltas
+after startup and connection cleanup when measuring quiet intervals. Counts are
+process local, so separate services require a snapshot from each process.

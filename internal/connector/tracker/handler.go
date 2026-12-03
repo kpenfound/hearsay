@@ -15,8 +15,14 @@ import (
 // the sender holding the source's token. Authentication precedes body parsing;
 // the entire request is validated before anything is emitted.
 func (c *Connector) Handler(sink connector.Sink) http.Handler {
+	return push.Handler(c.options(sink))
+}
+
+func (c *Connector) options(sink connector.Sink) push.Options[Request] {
 	reader, _ := sink.(connector.ArtifactReader)
-	return push.Handler(push.Options[Request]{
+
+	return push.Options[Request]{
+		Accepted: func() { c.last.Store(time.Now().UnixNano()) },
 		Messages: push.Messages{
 			Method:       "tickets and comments are POSTed",
 			Unauthorized: "the source's bearer token is required",
@@ -59,5 +65,5 @@ func (c *Connector) Handler(sink connector.Sink) http.Handler {
 				log.DebugContext(ctx, "tracker event ingested", "source", c.source, "event", result.Event.ID)
 			}
 		},
-	})
+	}
 }

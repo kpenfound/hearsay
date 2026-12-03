@@ -10,10 +10,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/kpenfound/hearsay/internal/telemetry/logtest"
+	"github.com/kpenfound/hearsay/internal/window"
 )
 
 const e2ePollEvery = 100 * time.Millisecond
@@ -57,15 +59,20 @@ func writeStackConfig(t *testing.T, text string) string {
 	return dir
 }
 
-func (r *e2eRun) startAll(dir string, probes ...string) (stop func(), distillerAddr, assertAddr string) {
+func (r *e2eRun) startAllWithClock(dir string, clock window.Clock, probes ...string) (stop func(), distillerAddr, assertAddr string) {
 	t := r.t
 	t.Helper()
 	distillerAddr, assertAddr = freeAddr(t), freeAddr(t)
+	dataDir := t.TempDir()
+	t.Setenv("HEARSAY_CONTROL_TOKEN", "e2e-private-service-credential-32bytes")
+	controlAddr := freeAddr(t)
+	r.controlAddr = controlAddr
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() {
-		done <- run(ctx, []string{"all", "--config", dir, "--listen", r.hooks, "--api-listen", r.apiAddr,
-			"--distiller-listen", distillerAddr, "--assert-worker-listen", assertAddr, "--log-format", "json"}, io.Discard, r.stderr)
+		done <- runAllWithClock(ctx, []string{"--config", dir, "--listen", r.hooks, "--api-listen", r.apiAddr,
+			"--data-dir", dataDir, "--data-retained", "--deployment", "e2e", "--control-listen", controlAddr,
+			"--inbox-outcome-retention", "87600h", "--distiller-listen", distillerAddr, "--assert-worker-listen", assertAddr, "--log-format", "json"}, io.Discard, r.stderr, clock)
 	}()
 	stopped := false
 	stop = func() {
@@ -164,4 +171,37 @@ func serveModelStub(w http.ResponseWriter, r *http.Request, structured func(tool
 		"content": []any{map[string]any{"type": "tool_use", "id": "toolu_stub", "name": tool.Name, "input": answer}},
 		"usage":   map[string]int{"input_tokens": 1, "output_tokens": 1},
 	})
+}
+
+type admittedStackClock struct {
+	mu    sync.Mutex
+	now   time.Time
+	admit chan struct{}
+}
+
+func (c *admittedStackClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *admittedStackClock) Wait(ctx context.Context, until time.Time) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.admit:
+		c.mu.Lock()
+		if until.After(c.now) {
+			c.now = until
+		}
+		c.mu.Unlock()
+		return nil
+	}
+}
+
+func (c *admittedStackClock) advance() {
+	select {
+	case c.admit <- struct{}{}:
+	default:
+	}
 }
