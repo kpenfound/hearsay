@@ -23,6 +23,8 @@ import (
 	"github.com/kpenfound/hearsay/internal/config"
 	"github.com/kpenfound/hearsay/internal/connector"
 	"github.com/kpenfound/hearsay/internal/connector/agent"
+	"github.com/kpenfound/hearsay/internal/connector/ingress"
+	"github.com/kpenfound/hearsay/internal/inbox"
 	"github.com/kpenfound/hearsay/internal/l0"
 	"github.com/kpenfound/hearsay/internal/l1"
 	"github.com/kpenfound/hearsay/internal/l2"
@@ -108,7 +110,7 @@ type Calls struct {
 	repo                 config.Repo
 	authority            config.Authority
 	assembler            *bundle.Assembler
-	cache                *bundleCache
+	cache                *readCache
 	resolver             *principal.Resolver
 	auth                 *authenticator
 	embedder             l1.Embedder
@@ -153,7 +155,7 @@ func NewCalls(q DB, repo config.Repo, embedder l1.Embedder) (*Calls, error) {
 		events:         l0.New(q),
 		graph:          graph,
 		assembler:      bundle.New(q).WithDirectiveSources(repo, resolver).WithAuthority(repo.Authority),
-		cache:          newBundleCache(),
+		cache:          newReadCache(),
 		authority:      repo.Authority,
 		resolver:       resolver,
 		auth:           auth,
@@ -168,7 +170,7 @@ func NewCalls(q DB, repo config.Repo, embedder l1.Embedder) (*Calls, error) {
 // WithBudget sets the bundle budget, in estimated tokens.
 func (c *Calls) WithBudget(tokens int) {
 	c.assembler = c.assembler.WithBudget(tokens)
-	c.cache = newBundleCache()
+	c.cache = newReadCache()
 }
 
 type call struct {
@@ -252,6 +254,26 @@ func (c *Calls) Call(ctx context.Context, caller Caller, name string, args json.
 		ctx = context.WithValue(ctx, responseKey{}, marker)
 	}
 	marker.stamp = stamp
+	evaluation, refreshing := ctx.Value(readEvaluationKey{}).(*readEvaluation)
+	if !refreshing {
+		evaluation = &readEvaluation{}
+		ctx = context.WithValue(ctx, readEvaluationKey{}, evaluation)
+	}
+	c.cache.mu.Lock()
+	reusable := c.cache.enabled && !refreshing && (name == "get_bundle" || isHandleCall(name))
+	c.cache.mu.Unlock()
+	var request readRequest
+	var key string
+	var generation readVersion
+	if reusable {
+		var body []byte
+		var err error
+		request, key, generation, body, err = c.reusableRead(ctx, caller, name, args, stamp)
+		if err != nil || body != nil {
+			return body, err
+		}
+		evaluation.deferAudit = true
+	}
 	if c.security != nil && name == "watch" {
 		var stop func()
 		ctx, stop = c.security.Observe(ctx, stamp)
@@ -297,6 +319,12 @@ func (c *Calls) Call(ctx context.Context, caller Caller, name string, args json.
 		telemetry.Logger(ctx).ErrorContext(ctx, "call failed", "call", name, "principal", caller.Principal, "agent", caller.Agent, "error", err)
 		return nil, errInternal
 	}
+	if name == "decide" {
+		if err := c.invalidateContent(ctx); err != nil {
+			return nil, errInternal
+		}
+		c.cache.clear(true)
+	}
 	if name == "delete" {
 		current, err := c.security.DeletionStamp(ctx)
 		if err != nil || current != marker.stamp {
@@ -312,13 +340,26 @@ func (c *Calls) Call(ctx context.Context, caller Caller, name string, args json.
 			marker.stamp = stamp
 		}
 	}
-	if raw, ok := result.([]byte); ok {
-		return raw, nil
+	body, raw := result.([]byte)
+	if !raw {
+		body, err = json.Marshal(result)
 	}
-	body, err := json.Marshal(result)
 	if err != nil {
 		telemetry.Logger(ctx).ErrorContext(ctx, "encoding a result failed", "call", name, "error", err)
 		return nil, errInternal
+	}
+	if reusable {
+		served, err := readFreshness(body, generation.publication, true)
+		if err != nil {
+			return nil, errInternal
+		}
+		if err := c.commitReadAudit(ctx, caller, evaluation.audit, served); err != nil {
+			return nil, errInternal
+		}
+		if err := c.retainRead(ctx, readEntry{key: key, request: request, body: body, audit: evaluation.audit, stamp: stamp, fresh: true}, generation); err != nil {
+			return nil, err
+		}
+		return served, nil
 	}
 	return body, nil
 }
@@ -387,31 +428,18 @@ func getBundle(ctx context.Context, c *Calls, caller Caller, reader l1.Reader, r
 	if err := required("scope", args.Scope); err != nil {
 		return nil, err
 	}
-	var revision int64
-	if err := c.db.QueryRow(ctx, `SELECT count(*) FROM bundle_changes`).Scan(&revision); err != nil {
-		return nil, fmt.Errorf("reading bundle watermark: %w", err)
-	}
-	key := bundleKey{args.Scope, caller.Principal, caller.Agent, args.Directive, reachKey(reader), revision}
-	entry, hit := c.cache.get(key)
-	if !hit {
-		b, report, err := c.assembler.AssembleForEvent(ctx, reader, args.Scope, args.Directive)
-		if err != nil {
-			return nil, err
-		}
-		body, err := bundle.Encode(b)
-		if err != nil {
-			return nil, err
-		}
-		entry = bundleValue{key: key, body: body, report: report}
-	}
-
-	if err := c.audit(ctx, caller, reader, args.Scope, entry.body, entry.report); err != nil {
+	b, report, err := c.assembler.AssembleForEvent(ctx, reader, args.Scope, args.Directive)
+	if err != nil {
 		return nil, err
 	}
-	if !hit {
-		c.cache.put(entry)
+	body, err := bundle.Encode(b)
+	if err != nil {
+		return nil, err
 	}
-	return entry.body, nil
+	if err := c.audit(ctx, caller, reader, args.Scope, body, report); err != nil {
+		return nil, err
+	}
+	return body, nil
 }
 
 // AuditRecord is what an audit event's payload.native holds. Bundle audits
@@ -577,6 +605,16 @@ func (c *Calls) appendAudit(ctx context.Context, caller Caller, audit AuditRecor
 	if err != nil {
 		return fmt.Errorf("encoding the audit record: %w", err)
 	}
+	if evaluation, ok := ctx.Value(readEvaluationKey{}).(*readEvaluation); ok {
+		evaluation.audit = record
+		if evaluation.refresh || (evaluation.deferAudit && audit.Status == 0) {
+			return nil
+		}
+	}
+	marker, ok := ctx.Value(responseKey{}).(*responseStamp)
+	if !ok || marker.stamp == (authorization.Stamp{}) {
+		return errAuthority
+	}
 	author := connector.Identity{Source: AuditSource, Kind: connector.IdentityUser, NativeID: caller.Principal}
 	participants := []connector.Participant(nil)
 	if caller.Agent != "" {
@@ -603,11 +641,20 @@ func (c *Calls) appendAudit(ctx context.Context, caller Caller, audit AuditRecor
 
 		ACL: connector.ACL{{Kind: connector.ACLIdentity, Source: AuditSource, NativeID: caller.Principal}},
 	}
-	appended, err := c.events.Append(ctx, ev)
+	payload, err := json.Marshal(ev)
+	if err != nil {
+		return fmt.Errorf("encoding audit event: %w", err)
+	}
+	owner := ingress.Owner(AuditSource, caller.Principal)
+	envelope, err := json.Marshal(ingress.Envelope{Source: AuditSource, Caller: caller.Principal, Kind: "audit.event", Identity: artifact, Payload: payload})
+	if err != nil {
+		return fmt.Errorf("encoding queued audit: %w", err)
+	}
+	appended, err := c.security.AppendAuditAt(ctx, marker.stamp, inbox.AppendRequest{Kind: "audit.event", Owner: owner, Identity: artifact, Payload: envelope})
 	if err != nil {
 		return fmt.Errorf("writing the audit event: %w", err)
 	}
-	telemetry.Logger(ctx).DebugContext(ctx, "call audited", "audit_event", appended.ID, "call", audit.Call,
+	telemetry.Logger(ctx).DebugContext(ctx, "call audited", "audit_receipt", appended.ID, "call", audit.Call,
 		"scope", audit.Scope, "principal", caller.Principal, "agent", caller.Agent)
 	return nil
 }

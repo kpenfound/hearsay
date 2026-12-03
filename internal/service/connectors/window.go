@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/kpenfound/hearsay/internal/audit"
 	"github.com/kpenfound/hearsay/internal/authorization"
 	"github.com/kpenfound/hearsay/internal/config"
 	"github.com/kpenfound/hearsay/internal/connector/ingress"
@@ -43,6 +44,9 @@ func windowRunners(ctx context.Context, cfg *config.Config, deps *Deps, owner bo
 		}
 	}
 	if owner && deps.RunIngestion == nil {
+		if err := control.Register(ctx, deps.Control, control.Participant{Name: "audits", Stage: control.Housekeeping}); err != nil {
+			return err
+		}
 		security, err := service.SourceAuthorization(cfg.Repo, deps.Control, deps.Pool)
 		if err != nil {
 			return err
@@ -56,6 +60,17 @@ func windowRunners(ctx context.Context, cfg *config.Config, deps *Deps, owner bo
 		coordinator := window.Coordinator{Backend: deps.Control, Clock: deps.WindowClock}
 		deps.RunIngestion = func(ctx context.Context, drainer *ingress.Drainer) error {
 			return service.RunAll(ctx, map[string]service.RunFunc{
+				"audits": func(ctx context.Context) error {
+					digest, err := cfg.Repo.SecurityDigest()
+					if err != nil {
+						return err
+					}
+					drainer := audit.Drainer(deps.Control, deps.Pool, authorization.Authority{Backend: deps.Control, Digest: digest})
+					return control.RunParticipant(ctx, deps.Control, "audits", []control.Stage{control.Housekeeping}, service.ObserveStage(ctx, func(ctx context.Context, a control.Assignment) (control.StageResult, error) {
+						result, err := drainer.DrainThrough(ctx, a.Cutoff, a.Fence)
+						return control.StageResult{Complete: err == nil && result.Complete()}, err
+					}))
+				},
 				"coordinator": coordinator.Run,
 				"authorization": func(ctx context.Context) error {
 					return control.RunParticipant(ctx, deps.Control, "authorization", securityStages, security)

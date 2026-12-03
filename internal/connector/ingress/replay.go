@@ -71,11 +71,21 @@ type ReplayGuard func(context.Context, inbox.Record, func(context.Context) error
 
 // Drainer replays ingestion records in sequence order through a fixed durable cutoff.
 type Drainer struct {
+	// KindPrefix selects the records owned by this drainer; empty selects ingest.*.
+	KindPrefix string
 	// Reconcile checks durable security completion before admitting a replay pass.
 	Reconcile func(context.Context) error
 	Backend   inbox.Backend
 	Writer    Writer
 	Guard     ReplayGuard
+}
+
+func (d *Drainer) owns(kind string) bool {
+	prefix := d.KindPrefix
+	if prefix == "" {
+		prefix = "ingest."
+	}
+	return strings.HasPrefix(kind, prefix)
 }
 
 // DrainResult reports this pass's confirmed outcomes and the remaining barrier.
@@ -112,12 +122,19 @@ func (d *Drainer) DrainThrough(ctx context.Context, cutoff, fence uint64) (Drain
 		}
 		for _, record := range records {
 			after = record.Receipt.Sequence
-			if !strings.HasPrefix(record.Kind, "ingest.") {
+			if !d.owns(record.Kind) {
 				continue
 			}
 			var out inbox.Outcome
 			apply := func(ctx context.Context) error {
-				var err error
+				current, err := d.Backend.LookupReceipt(ctx, record.Owner, record.Receipt.ID)
+				if err != nil {
+					return err
+				}
+				if current.Outcome.Resolved() {
+					out = current.Outcome
+					return nil
+				}
 				out, err = d.Writer.Commit(ctx, record)
 				if err != nil {
 					return fmt.Errorf("writing accepted ingestion: %w", err)
@@ -176,7 +193,7 @@ func (d *Drainer) unresolved(ctx context.Context, cutoff uint64) (int, error) {
 		}
 		for _, record := range records {
 			after = record.Receipt.Sequence
-			if strings.HasPrefix(record.Kind, "ingest.") {
+			if d.owns(record.Kind) {
 				count++
 			}
 		}

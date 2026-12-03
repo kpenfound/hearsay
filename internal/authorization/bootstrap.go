@@ -133,6 +133,9 @@ func (a Authority) bootstrapFence(ctx context.Context, f Fence, namespace string
 		}
 		head.Epoch++
 		f.Epoch = head.Epoch
+		if f.Kind == Deletion || f.Kind == Policy {
+			head.RedactionEpoch = head.Epoch
+		}
 		head.Pending[f.ID] = f
 		changes := append([]inbox.Change{}, evidence...)
 		changes = append(changes, inbox.Change{Namespace: namespace, Key: f.ID, Expected: existing.Version, Data: data})

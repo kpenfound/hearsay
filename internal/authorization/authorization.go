@@ -44,6 +44,8 @@ type Stamp struct {
 	TrustID string `json:"trust_id"`
 	Epoch   uint64 `json:"epoch"`
 	Digest  string `json:"digest"`
+	// RedactionEpoch retains deletion/policy invalidation across missed notifications.
+	RedactionEpoch uint64 `json:"redaction_epoch,omitempty"`
 }
 
 type reservation struct {
@@ -203,6 +205,9 @@ func (a Authority) Begin(ctx context.Context, id, scope string, kind Kind) (Fenc
 			return Fence{}, ErrUnsafe
 		}
 		s.Epoch++
+		if kind == Deletion || kind == Policy {
+			s.RedactionEpoch = s.Epoch
+		}
 		fence = Fence{ID: id, Scope: scope, Kind: kind, Epoch: s.Epoch}
 		s.Pending[id] = fence
 		err = a.save(ctx, version, s, nil)

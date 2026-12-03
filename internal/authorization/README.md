@@ -17,6 +17,9 @@ under the same stamp. Missing permission or session proof requires an authorized
 authoritative read or refusal. The existing readers retain responsibility for
 requested and current revision ACLs, inherited container restrictions, hidden
 Work entities and session identity.
+`Stamp.RedactionEpoch` records the most recent deletion or policy admission.
+Disposable consumers can drop retained request arguments as well as results
+even when that obligation completed before they observed its notification.
 
 ## Serve a response
 
@@ -161,6 +164,10 @@ effective; a producer prepared under an earlier stamp cannot append or refresh
 afterward. Publish disposable results with `Publish` under their retained stamp.
 Downstream cache and watch consumers own eviction and buffered notification
 handling and must apply these guards before returning or publishing content.
+`AppendAuditAt` combines the original response stamp check and audit append in
+one local transaction. Its read-only authority guard rejects delayed private
+appends after admission; an uncertain append cannot bypass deletion by arriving
+after a producer has returned.
 
 ## Operate retained trust
 

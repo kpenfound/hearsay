@@ -59,6 +59,11 @@ func (r *Readiness) StageResult(err error) {
 	r.report("stage", err != nil)
 }
 
+// ReadProjectionResult reports whether read refresh and invalidation loops can run.
+func (r *Readiness) ReadProjectionResult(err error) {
+	r.report("read_projection", err != nil)
+}
+
 // ModelUnavailable marks a worker without its required model capability unusable.
 func (r *Readiness) ModelUnavailable() { r.report("model", true) }
 
@@ -80,7 +85,7 @@ func (r *Readiness) Status() LocalStatus {
 		stats := *r.backlog
 		out.Backlog = &stats
 	}
-	for _, component := range []string{"control", "storage_capacity", "database", "stage", "model"} {
+	for _, component := range []string{"control", "storage_capacity", "database", "stage", "read_projection", "model"} {
 		failed := r.failures[component]
 		if component == "stage" {
 			for _, stageFailed := range r.stages {
@@ -94,6 +99,7 @@ func (r *Readiness) Status() LocalStatus {
 				"storage_capacity": "durable storage capacity is exhausted",
 				"database":         "the last database operation failed",
 				"stage":            "the last processing stage failed",
+				"read_projection":  "read projections are unavailable",
 				"model":            "the required model tier is unavailable",
 			}[component]
 			return out

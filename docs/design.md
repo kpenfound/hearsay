@@ -300,9 +300,46 @@ Rules:
 - A decision a `work` source recorded is a stance with a `decision` entry: its id and decider, whether it is `current` or `superseded` and by which decision, and the L1 document holding its full record. It is served once, on the entity it belongs to — a workstream's bundle also serves the decisions it inherits from its project — and, like any stance, is held to the budget. `traverse` carries the same entry on the topic and stance nodes.
 - No code content. Entity ids and path patterns only.
 - Identical output regardless of which interface asked. That is the test of centralization.
-- Cacheable. The API keys encoded bundles by caller, scope, directive and a
-  committed revision of non-audit L0 events and L1/L2 writes. Every served
-  response still appends its own audit event.
+- Cacheable. The API retains at most 128 hot read requests and 8 MiB of
+  requests, encoded results and audit templates per serving bank. A separate
+  preparation bank has the same bounds. Requests include the operation and
+  whitespace-normalized arguments, human, agent and session. Argument field
+  order and duplicate fields are preserved for both identity and refresh so
+  they retain the operation decoder's semantics. An authoritative read proves
+  reach, inherited/container ACLs and session access under the loaded
+  configuration and trusted security epoch. Only that same caller and epoch
+  can reuse the result. Authentication runs on every HTTP and MCP request.
+  Hits consult the private local authority and completed-generation marker;
+  they perform no Postgres reach, ACL, session, watermark or audit operations.
+  Bundle, L0, L1, stance history, search, resolve and traversal share these
+  limits. Eviction, lost preparation and restart cause authorized misses.
+- The coordinator admits refresh of retained requests during projection.
+  Preparation uses the ordinary readers without producing response audits.
+  It keeps the serving bank separate and publishes the whole prepared bank
+  only after the matching completed window, generation and ownership fence
+  appear on the private boundary. Failed preparation exposes none of its
+  results. Expected missing or refused targets leave the hot set. A miss can
+  observe newer committed content without completing a generation.
+  Responses include `freshness.generation`, `completed_at`, `age_seconds` and
+  `origin`: `completed_window` for prepared results or `authoritative_read`
+  for demand reads. Generation zero means no completed window is known.
+  Age measures time since completion, not a guaranteed freshness bound.
+  Authenticated `GET /v1/read-status` reports retained entry/byte bounds,
+  preparation size, hits, misses and the process's known publication state.
+- Security stamps remain independent of content generations. A pending or
+  untrusted authorization/deletion transition refuses hits and fallback reads.
+  The API discards invalidated results and drops retained requests on observed
+  deletion or policy invalidation. Retained arguments keep their admission's
+  redaction epoch through refresh. Preparation, publication and invalidation
+  purge older requests from both banks, including when deletion completed
+  before its notification arrived. Delayed notifications preserve requests
+  admitted after that deletion. Refresh and retention use security mutation
+  reservations; actual response delivery holds a publication reservation.
+  A completed content generation cannot authorize a superseded result.
+  Synchronous decisions and Discord commands advance a shared local content
+  revision so another API process cannot reuse the result that preceded them.
+  This invalidates disposable values without completing a window or altering
+  authorization grants.
 
 ## Read and assert API
 
@@ -489,7 +526,25 @@ Agent classes:
 
 A class's rights are the agent's own. An agent that *carries* a person's decision through `decide` does not exercise them: the decision is the human's, the scope's ratify policy is checked against the human, and the agent is only recorded as the carrier. Any class that writes (worker and above) may carry; an observer may not. No class gains ratify, demote or merge authority from carrying.
 
-Every bundle served is itself an L0 audit event: who asked, on whose behalf, what scope, what was filtered.
+Every bundle response and authenticated session handle call durably appends its
+own audit to the local inbox before a protected response can be transmitted.
+Append atomically checks the response's original security stamp; a delayed
+append cannot cross deletion admission. Storage failure withholds the response.
+Each record retains the human and agent attribution, class, session and source,
+closed human-only ACL, returned ids and filtering counts. A bundle audit hashes
+the exact response bytes. Audits contain no query text, source content, prompts
+or completions. Refused handles retain their status and omit target/returned ids.
+
+The owner replays captured audits in sequence during admitted housekeeping,
+after security/deletion reconciliation. Later arrivals remain above the fixed
+cutoff for a later window. The ordinary L0 receipt transaction commits the event
+and replay ledger together; retries after an uncertain commit or lost local
+outcome reuse the original receipt and event identity. Each appears once
+logically in Postgres. Replay retains security mutation fencing through commit
+and local outcome, rechecks local deletion outcomes and refuses removed
+provenance. Deletion also tombstones pending audit residue. Session traces and
+evaluation see replayed audits ordered by occurrence time, preserving attribution
+when an agent's next action reaches Postgres before its audit.
 
 ## Deletion and provenance
 

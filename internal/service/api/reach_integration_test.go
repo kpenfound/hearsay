@@ -130,6 +130,7 @@ func newReachWorld(t *testing.T) *reachWorld {
 	if err != nil {
 		t.Fatal(err)
 	}
+	w.admitAudits = func(t *testing.T) { admitAudits(t, calls, pool) }
 	w.server = httptest.NewServer(api.Handler(calls, pool))
 	t.Cleanup(w.server.Close)
 	return w
@@ -336,6 +337,7 @@ func TestTheAuditRecordCountsWhatReachWithheld(t *testing.T) {
 	w.both(t, shedForKyle, "get_bundle", map[string]any{"scope": w.item})
 	w.both(t, peekKyle, "get_bundle", map[string]any{"scope": w.web})
 	w.both(t, annAlone, "get_bundle", map[string]any{"scope": w.item})
+	w.admitAudits(t)
 
 	events, err := w.events.List(t.Context(), l0.ListOptions{Filter: l0.Filter{Source: api.AuditSource, Kind: connector.KindAudit}, Newest: true, Limit: 100})
 	if err != nil {

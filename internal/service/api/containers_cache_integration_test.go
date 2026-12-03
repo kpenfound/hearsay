@@ -8,9 +8,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kpenfound/hearsay/internal/authorization"
 	"github.com/kpenfound/hearsay/internal/config"
 	"github.com/kpenfound/hearsay/internal/connector"
 	"github.com/kpenfound/hearsay/internal/db/dbtest"
+	"github.com/kpenfound/hearsay/internal/inbox"
 	"github.com/kpenfound/hearsay/internal/l0"
 	"github.com/kpenfound/hearsay/internal/l1"
 	"github.com/kpenfound/hearsay/internal/l2"
@@ -26,6 +28,9 @@ func TestContainerAccessChangeInvalidatesBundleWithoutRepost(t *testing.T) {
 	}
 	calls, err := trustedLocalCalls(t, pool, repo, nil)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := calls.EnableReadProjections(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	const scope = "code:cache-container"
@@ -83,8 +88,15 @@ func TestContainerAccessChangeInvalidatesBundleWithoutRepost(t *testing.T) {
 		t.Fatalf("public repository's work document missing: %s", first)
 	}
 	again := request()
-	if &first[0] != &again[0] {
-		t.Fatal("unchanged bundle did not use cached encoding")
+	if !bytes.Equal(first, again) {
+		t.Fatal("unchanged bundle changed bytes")
+	}
+	if calls.ReadProjectionStatus().Hits != 1 {
+		t.Fatal("container authorization proof was not reused")
+	}
+	fence, err := calls.security.Begin(t.Context(), "private-container", root.Source, authorization.Resync)
+	if err != nil {
+		t.Fatal(err)
 	}
 
 	root.NativeID = root.Payload.Artifact + "@private"
@@ -93,12 +105,15 @@ func TestContainerAccessChangeInvalidatesBundleWithoutRepost(t *testing.T) {
 	if _, err := events.Append(t.Context(), root); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := calls.Call(t.Context(), Caller{Principal: "reader"}, "get_bundle", json.RawMessage(`{"scope":"`+scope+`"}`)); err == nil {
+		t.Fatal("container change served a superseded proof")
+	}
+	if err := calls.security.Complete(t.Context(), fence, []inbox.Change{{Namespace: "test-container-proof", Key: "private", Data: []byte("current container ACL committed")}}); err != nil {
+		t.Fatal(err)
+	}
 	after := request()
 	if bytes.Contains(after, []byte(doc.ID)) {
 		t.Fatalf("cached bundle leaked document during ACL resync: %s", after)
-	}
-	if calls.cache.order.Len() != 2 {
-		t.Fatalf("cache entries = %d, want old and new L0 watermark", calls.cache.order.Len())
 	}
 	stored, err := docs.Get(t.Context(), doc.ID)
 	if err != nil || !stored.ACL.Equal(doc.ACL) {

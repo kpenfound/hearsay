@@ -7,6 +7,11 @@ import (
 	"github.com/kpenfound/hearsay/internal/db"
 )
 
+// ObserveStage binds admitted work to the readiness status carried by ctx.
+func ObserveStage(ctx context.Context, handle control.StageHandler) control.StageHandler {
+	return readinessFrom(ctx).ObserveStage(handle)
+}
+
 // ObserveStage labels admitted database work and retains each stage's last outcome.
 // Incomplete work stays unready until that same stage completes successfully.
 func (r *Readiness) ObserveStage(handle control.StageHandler) control.StageHandler {

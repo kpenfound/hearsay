@@ -136,6 +136,7 @@ func newWorldIn(t *testing.T, pool *pgxpool.Pool) *world {
 		t.Fatal(err)
 	}
 	w.calls = calls
+	w.admitAudits = func(t *testing.T) { admitAudits(t, calls, pool) }
 	w.server = httptest.NewServer(api.Handler(calls, pool))
 	t.Cleanup(w.server.Close)
 	return w
@@ -440,6 +441,7 @@ func TestEveryBundleServedIsAnAuditEvent(t *testing.T) {
 	w := newWorld(t)
 	body := w.http(t, shedKyle, "get_bundle", map[string]any{"scope": w.scope})
 	w.mcp(t, sam, "get_bundle", map[string]any{"scope": w.scope})
+	w.admitAudits(t)
 
 	events, err := l0.New(w.pool).List(t.Context(), l0.ListOptions{Filter: l0.Filter{Source: api.AuditSource, Kind: connector.KindAudit}, Newest: true, Limit: 50})
 	if err != nil {

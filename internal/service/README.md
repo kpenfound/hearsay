@@ -67,10 +67,32 @@ socket writes/bytes across pooled and dedicated connections. Reads of these
 counters perform no IO. Treat them as cumulative per-process observations; take
 before/after snapshots after pool cleanup to measure a quiet interval.
 
-The API keeps a bounded, per-process cache of encoded bundles. Its key includes
-the caller, scope, directive and a committed revision of non-audit L0 events
-and L1/L2 writes. Every response still appends its own audit event; a restart
-clears the cache along with the loaded configuration and grants.
+The API keeps bounded serving and preparation banks, each limited to 128 hot
+requests and 8 MiB of retained requests, results and audit templates. Bundle
+and handle hits precede reach, container ACL and session lookup. Each result
+requires its original caller/session and trusted configuration/security stamp,
+plus the current completed generation. Misses use the ordinary authorized
+readers. Projection assignments refresh only retained requests and publish
+their prepared bank after the matching completed-generation marker.
+Responses carry completion time, age and whether they came from a completed
+window or a demand read. `ReadProjectionStatus` reports local counts, bytes,
+hits, misses and publication state without IO.
+Authenticated `GET /v1/read-status` serves that process's accounting.
+If a read refresh or invalidation loop fails, the API discards retained reads,
+reports unready and keeps its probe endpoints available. It retries registration
+and generation lookup through local control once per second until recovery or
+cancellation. Recovery does not clear another processing stage's failure.
+
+Every bundle response and session handle call appends its own audit through an
+atomic local security-stamp guard before delivery. Required audit failure
+withholds the response. The connectors owner replays audits through the shared
+receipt transaction during housekeeping and defers arrivals above the fixed
+cutoff. ID-only payloads, closed ACLs and occurrence-time attribution remain
+the session/evaluation contract.
+Successful synchronous decisions and Discord commands advance a shared local
+read-content revision. All API processes discard values prepared under an older
+revision without marking a content generation complete. Security epochs remain
+independent and continue to gate every read.
 
 The four subcommand names are a contract with the Dagger module and the
 deployment manifests. `hearsay all` is a development convenience and is never a

@@ -27,6 +27,13 @@ func TestLocalProbeStates(t *testing.T) {
 		{"stage failure", func() { local.StageResult(errors.New("private model completion")) }, 503, "failed"},
 		{"other database success preserves stage failure", func() { local.DatabaseResult(nil) }, 503, "failed"},
 		{"stage recovery", func() { local.StageResult(nil) }, 200, "ok"},
+		{"read projections unavailable", func() { local.ReadProjectionResult(errors.New("internal read state")) }, 503, "failed"},
+		{"other stage success preserves read projection failure", func() { local.StageResult(nil) }, 503, "failed"},
+		{"read projection recovery preserves stage failure", func() {
+			local.StageResult(errors.New("private stage outcome"))
+			local.ReadProjectionResult(nil)
+		}, 503, "failed"},
+		{"recovered stage and read projections", func() { local.StageResult(nil) }, 200, "ok"},
 		{"missing model", local.ModelUnavailable, 503, "failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

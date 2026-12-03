@@ -42,6 +42,7 @@ func TestEvalReadsSessionTrails(t *testing.T) {
 	twoEndpoint.post(t, connector.KindNextAction, map[string]any{"next": "1", "scope": w.scope, "action": "asked"}, time.Now().UTC())
 
 	w.http(t, shedKyle, "get_bundle", args)
+	w.admitAudits(t)
 
 	report, err := eval.Compute(t.Context(), w.pool, config.Authority{}, eval.Options{Since: since, Until: time.Now().UTC().Add(time.Minute), Scope: w.scope})
 	if err != nil {

@@ -18,6 +18,11 @@ A coordinator captures a durable cutoff with `Backend.CaptureCutoff` and invokes
 drainer. It reads ingestion records in global sequence order, stops at the first
 failure and leaves records above the cutoff untouched. Other inbox kinds,
 including audit records, belong to their own replay participants and barriers.
+`Drainer.KindPrefix` selects a participant's record family; empty selects
+`ingest.*`. The audit participant selects `audit.*` during housekeeping.
+After acquiring its security guard the drainer rereads the local outcome, so
+deletion cleanup can resolve a previously scanned record without delayed replay
+restoring its payload.
 A source absent from the loaded configuration, an unsupported payload, a failed
 guard or an unknown write error remains unresolved.
 

@@ -393,6 +393,7 @@ func TestTraverseAuditContainsOnlyHandleIDs(t *testing.T) {
 		t.Fatalf("invalid audit call=%+v %+v", a, b)
 	}
 
+	w.admitAudits(t)
 	rows, err := w.pool.Query(t.Context(), `SELECT payload->'native' FROM l0_events WHERE source='hearsay' AND payload->'native'->>'session'=$1 AND payload->'native'->>'session_source'=$2 ORDER BY seq`, session, source)
 	if err != nil {
 		t.Fatal(err)

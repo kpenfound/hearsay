@@ -154,6 +154,11 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 	if err := calls.WithAuthorization(ctx, deps.Control); err != nil {
 		return err
 	}
+	if err := calls.EnableReadProjections(ctx); err != nil {
+		return err
+	}
+	ctx, stopReads := context.WithCancel(ctx)
+	defer stopReads()
 	listener := deps.Listener
 	if listener == nil {
 		addr := deps.Listen
@@ -174,12 +179,15 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 		if interactions, err = NewInteractions(deps.Pool, cfg.Repo, deps.Discord...); err != nil {
 			return err
 		}
+		interactions.invalidateContent = calls.invalidateContent
 		mux := http.NewServeMux()
 		mux.Handle("/", handler)
 		mux.Handle("POST "+DiscordPath("{source}"), interactions)
 		handler = mux
 	}
+	opening := &openingConnections{pending: map[net.Conn]struct{}{}}
 	server := &http.Server{
+		ConnState:         opening.observe,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 
@@ -191,6 +199,11 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 		"embedding", embedder != nil)
 
 	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		calls.runReadProjectionService(ctx, local)
+	}()
 	if deps.Tailnet != nil {
 		wg.Add(1)
 		go func() {
@@ -219,13 +232,14 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 	case err = <-done:
 	case <-ctx.Done():
 		grace, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownGrace)
-		err = server.Shutdown(grace)
+		err = opening.shutdown(grace, server)
 		cancel()
 		err = errors.Join(err, <-done)
 	}
 	if interactions != nil {
 		interactions.Stop()
 	}
+	stopReads()
 	wg.Wait()
 	log.InfoContext(ctx, "api stopped")
 	return err
@@ -288,6 +302,14 @@ func Handler(calls *Calls, pool *pgxpool.Pool, local ...*service.Readiness) http
 		_, _ = w.Write(body)
 	})
 	mux.Handle("/mcp", MCP(calls))
+	mux.HandleFunc("GET /v1/read-status", func(w http.ResponseWriter, r *http.Request) {
+		if _, err := calls.auth.authenticate(r.Header); err != nil {
+			writeError(w, err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(calls.ReadProjectionStatus())
+	})
 	if len(local) > 0 {
 		service.RegisterLocalProbes(mux, pool, local[0])
 	} else {
