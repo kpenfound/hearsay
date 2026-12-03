@@ -64,6 +64,11 @@ func (r *Readiness) ReadProjectionResult(err error) {
 	r.report("read_projection", err != nil)
 }
 
+// WatchProjectionResult reports whether watch refresh and subscriptions can run.
+func (r *Readiness) WatchProjectionResult(err error) {
+	r.report("watch_projection", err != nil)
+}
+
 // ModelUnavailable marks a worker without its required model capability unusable.
 func (r *Readiness) ModelUnavailable() { r.report("model", true) }
 

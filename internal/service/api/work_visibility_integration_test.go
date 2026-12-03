@@ -616,6 +616,8 @@ func TestWorkEntityVisibilityAlsoFiltersHistoricalSessionListings(t *testing.T) 
 
 func TestWorkEntityVisibilityGuardsWatchWithReadableEvidence(t *testing.T) {
 	w := newWorkVisibilityWorld(t, "acme/api")
+	projections := &watchWorld{pool: w.pool, calls: w.calls}
+	projections.runProjections(t)
 	w.repositoryRevision(t, "acme/api", "repo-issue", "private", 1, connector.ACL{{Kind: connector.ACLGroup, Source: "github", NativeID: "acme/api"}})
 	baseline, _ := w.both(t, annAlone, "watch", map[string]string{"scope": "work:projects:absent"})
 	var start api.Watched
@@ -625,15 +627,18 @@ func TestWorkEntityVisibilityGuardsWatchWithReadableEvidence(t *testing.T) {
 	w.put(t, "github", "watch-note", openACL, []string{w.repo, w.projectEntity, w.streamEntity}, "watch visibility proof")
 
 	(&watchWorld{pool: w.pool}).pumped(t)
+	if !projections.publish(t) {
+		t.Fatal("completed work projection did not publish")
+	}
 	for _, entity := range []string{w.projectEntity, w.streamEntity} {
 		args := func(scope string) map[string]string { return map[string]string{"scope": scope, "after": start.Cursor} }
 		ownerHTTP, ownerMCP := w.both(t, api.Caller{Principal: "kyle"}, "watch", args(entity))
-		if ownerHTTP.status != http.StatusOK || ownerMCP.isError || ownerHTTP.body != ownerMCP.body || !strings.Contains(ownerHTTP.body, l1.DocID("github", "watch-note")) {
+		if ownerHTTP.status != http.StatusOK || ownerMCP.isError || !sameWatchAnswer(t, ownerHTTP, ownerMCP) || !strings.Contains(ownerHTTP.body, l1.DocID("github", "watch-note")) {
 			t.Fatalf("readable scope watch HTTP %+v MCP %+v", ownerHTTP, ownerMCP)
 		}
 		hiddenHTTP, hiddenMCP := w.both(t, annAlone, "watch", args(entity))
 		missingHTTP, missingMCP := w.both(t, annAlone, "watch", args("work:projects:absent"))
-		if hiddenHTTP != missingHTTP || hiddenMCP != missingMCP {
+		if !sameWatchAnswer(t, hiddenHTTP, missingHTTP) || !sameWatchAnswer(t, hiddenMCP, missingMCP) {
 			t.Fatalf("hidden scope watch HTTP %+v MCP %+v; missing HTTP %+v MCP %+v", hiddenHTTP, hiddenMCP, missingHTTP, missingMCP)
 		}
 	}

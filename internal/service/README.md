@@ -94,6 +94,19 @@ read-content revision. All API processes discard values prepared under an older
 revision without marking a content generation complete. Security epochs remain
 independent and continue to gate every read.
 
+The API also registers required `api-watches` projection work. Its independent
+serving and preparation banks each hold at most 128 authorized scope/filter
+requests, 8 MiB and 512 notifications per request. At most 128 calls wait locally.
+Requests expire after 30 minutes without use; window refresh preserves that limit.
+Private completed-generation and authorization subscriptions wake the waits.
+Warm cursor ranges bypass reach and session reads and perform no Postgres IO.
+Restart, eviction and expired history use authoritative catch-up through the
+saved completed feed boundary, labeled `watch_cache_miss`. No timer scans the
+database. Deletion removes retained arguments and buffered notifications under
+their admission redaction epoch. Response publication holds the shared security
+permit through transmission. Authenticated `GET /v1/watch-status` exposes local
+retention, waiters and counters without IO.
+
 The four subcommand names are a contract with the Dagger module and the
 deployment manifests. `hearsay all` is a development convenience and is never a
 deployment target. It is built on `RunAll`, which stops on the first *return* rather than the

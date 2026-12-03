@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -15,36 +14,28 @@ import (
 	"github.com/kpenfound/hearsay/internal/l0"
 	"github.com/kpenfound/hearsay/internal/l1"
 	"github.com/kpenfound/hearsay/internal/principal"
-	"github.com/kpenfound/hearsay/internal/queue"
-	"github.com/kpenfound/hearsay/internal/service/distiller"
 )
 
-// How long `watch` waits.
 const (
 	// DefaultWatchWait is how long a watch that finds nothing waits for a
 	// notification before it returns an empty list: long enough that a
 	// consumer is not polling, short enough for the proxies between it and
 	// Hearsay to leave the request alone.
 	DefaultWatchWait = 25 * time.Second
-	// DefaultWatchPoll is how often a waiting watch reads the feed again. It
-	// holds no database connection in between.
+	// DefaultWatchPoll is retained for callers configuring WithWatch.
 	DefaultWatchPoll = time.Second
 	// MaxNotifications is the most one watch returns. The cursor it returns is
 	// where the next one picks up.
 	MaxNotifications = 100
 )
 
-// WithWatch sets how long a watch waits for a notification before it returns
-// an empty list, and how often it reads the feed while it waits. Zero is the
-// default for either.
+// WithWatch sets the local notification wait. The poll argument is ignored;
+// waiting watches use private generation subscriptions.
 func (c *Calls) WithWatch(wait, poll time.Duration) {
 	if wait <= 0 {
 		wait = DefaultWatchWait
 	}
-	if poll <= 0 {
-		poll = DefaultWatchPoll
-	}
-	c.watchWait, c.watchPoll = wait, poll
+	c.watchWait = wait
 }
 
 func (c *Calls) stopWatches() { c.stopOnce.Do(func() { close(c.stopping) }) }
@@ -65,6 +56,15 @@ type Notification struct {
 type Watched struct {
 	Notifications []Notification `json:"notifications"`
 	Cursor        string         `json:"cursor"`
+	Freshness     WatchFreshness `json:"freshness"`
+}
+
+// WatchFreshness identifies the completed generation supplying notifications.
+// AgeSeconds is zero when no generation has completed.
+type WatchFreshness struct {
+	Generation  uint64    `json:"generation"`
+	CompletedAt time.Time `json:"completed_at"`
+	AgeSeconds  int64     `json:"age_seconds"`
 }
 
 // WatchFilter narrows a watch to some event kinds and sources. An empty list
@@ -101,143 +101,15 @@ func decodeWatchCursor(s string) (l0.Mark, error) {
 	return l0.ParseMark(position)
 }
 
-func watch(ctx context.Context, c *Calls, caller Caller, reader l1.Reader, raw json.RawMessage) (any, error) {
-	if err := c.mayWatch(caller); err != nil {
-		return nil, err
+func watch(ctx context.Context, c *Calls, caller Caller, _ l1.Reader, raw json.RawMessage) (any, error) {
+	marker, ok := ctx.Value(responseKey{}).(*responseStamp)
+	if !ok {
+		return nil, errAuthority
 	}
-	var args struct {
-		Scope  string      `json:"scope"`
-		Filter WatchFilter `json:"filter"`
-		After  string      `json:"after"`
-	}
-	if err := decode(raw, &args); err != nil {
-		return nil, err
-	}
-	if err := required("scope", args.Scope); err != nil {
-		return nil, err
-	}
-
-	var from l0.Mark
-	var err error
-	if args.After == "" {
-		from, err = c.events.Now(ctx)
-	} else if from, err = decodeWatchCursor(args.After); err != nil {
-		return nil, fail(http.StatusBadRequest, "after is not a cursor a watch returned")
-	}
-	if err != nil {
-		return nil, err
-	}
-	hidden, err := c.graph.HiddenWorkEntities(ctx, reader)
-	if err != nil {
-		return nil, err
-	}
-
-	covered, err := c.graph.Descendants(ctx, []string{args.Scope})
-	if err != nil {
-		return nil, fmt.Errorf("reading what %s covers: %w", args.Scope, err)
-	}
-
-	on := map[string]bool{}
-	for _, id := range covered {
-		if !hidden.Hidden(args.Scope) && !hidden.Hidden(id) && reader.InReach([]string{id}) {
-			on[id] = true
-		}
-	}
-
-	deadline := time.Now().Add(c.watchWait)
-	wait := time.NewTimer(c.watchWait)
-	defer wait.Stop()
-	poll := time.NewTicker(c.watchPoll)
-	defer poll.Stop()
-	for {
-		notes, next, err := c.scan(ctx, reader, on, args.Filter, from, deadline)
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil, errCancelled
-			}
-			return nil, err
-		}
-		from = next
-		if len(notes) > 0 {
-			return Watched{Notifications: notes, Cursor: encodeWatchCursor(from)}, nil
-		}
-		select {
-		case <-ctx.Done():
-			return nil, errCancelled
-		case <-c.stopping:
-			return Watched{Notifications: []Notification{}, Cursor: encodeWatchCursor(from)}, nil
-		case <-wait.C:
-			return Watched{Notifications: []Notification{}, Cursor: encodeWatchCursor(from)}, nil
-		case <-poll.C:
-		}
-	}
+	return c.localWatch(ctx, caller, raw, marker.stamp)
 }
 
 var errCancelled = &Error{Status: http.StatusServiceUnavailable, Message: "the watch was cancelled"}
-
-func (c *Calls) scan(ctx context.Context, reader l1.Reader, on map[string]bool, filter WatchFilter, from l0.Mark, deadline time.Time) ([]Notification, l0.Mark, error) {
-	notes := []Notification{}
-	for {
-		changes, err := c.events.Changes(ctx, from.From, l0.Filter{}, l0.MaxLimit)
-		if err != nil {
-			return nil, from, err
-		}
-		if len(changes) == 0 {
-			return notes, from, nil
-		}
-
-		candidates := map[string]string{}
-		ids, targets := []string{}, []string{}
-		for _, change := range changes {
-			ev := change.Event
-			if from.Committed(change.Cursor) || !c.mayNotify(reader, filter, ev) {
-				continue
-			}
-			target, ok, err := distiller.TargetOf(ctx, ev, c.events)
-			if err != nil {
-				return nil, from, err
-			}
-			if ok {
-				candidates[ev.ID] = target
-				ids, targets = append(ids, ev.ID), append(targets, target)
-			}
-		}
-
-		distilled, err := l0.NewCursors(c.db).Load(ctx, distiller.Consumer)
-		if err != nil {
-			return nil, from, err
-		}
-		unfinished, err := queue.Unfinished(ctx, c.db, distiller.JobKind(), targets)
-		if err != nil {
-			return nil, from, err
-		}
-		holders, err := c.docs.Holders(ctx, ids)
-		if err != nil {
-			return nil, from, err
-		}
-		for _, change := range changes {
-			ev := change.Event
-			target, candidate := candidates[ev.ID]
-			held := holders[ev.ID]
-			if candidate && len(held) == 0 && (distilled.Compare(change.Cursor) < 0 || unfinished[target]) {
-				return notes, from, nil
-			}
-			from = from.Past(change.Cursor)
-			if !candidate {
-				continue
-			}
-			if doc, ok := onScope(reader, on, held); ok {
-				notes = append(notes, Notification{Event: ev.ID, Kind: ev.Kind, Source: ev.Source, Time: ev.Time, Document: doc})
-				if len(notes) == MaxNotifications {
-					return notes, from, nil
-				}
-			}
-		}
-		if len(changes) < l0.MaxLimit || !time.Now().Before(deadline) {
-			return notes, from, nil
-		}
-	}
-}
 
 func (c *Calls) mayNotify(reader l1.Reader, filter WatchFilter, ev connector.Event) bool {
 	switch {

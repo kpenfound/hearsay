@@ -40,15 +40,17 @@
 //
 // `watch` is how a consumer learns something changed without polling bundles:
 // a long poll with an opaque cursor over the L0 change feed, returning the
-// events on a scope once they are distilled, as handles with no content. It
-// keeps no state between calls, so it is an ordinary call over both interfaces
-// like the rest. A person may watch, and an agent of class orchestrator or
+// events on a scope from completed windows, as handles with no content.
+// Bounded local histories retain authorized scope/filter and cursor ranges;
+// misses use authoritative catch-up through the completed feed boundary.
+// A person may watch, and an agent of class orchestrator or
 // above. What it delivers is filtered by the access lists and the reach as
 // every read is, and what it withholds leaves no trace: the cursor passes it
 // and nothing in the response carries a position. Hearsay's own audit events,
 // and whatever is never distilled, never notify. A waiting watch holds no
-// database connection, and ends when its request is cancelled or the server
-// stops.
+// database connection or poll, and ends when its request is cancelled or the
+// server stops. Private generation and authorization subscriptions wake local
+// waiters across separate service processes.
 //
 // Beside the calls, the API is the Discord interaction adapter
 // ([Interactions]): for a Discord source that configures its application and is
@@ -157,6 +159,9 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 	if err := calls.EnableReadProjections(ctx); err != nil {
 		return err
 	}
+	if err := calls.EnableWatchProjections(ctx); err != nil {
+		return err
+	}
 	ctx, stopReads := context.WithCancel(ctx)
 	defer stopReads()
 	listener := deps.Listener
@@ -203,6 +208,11 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 	go func() {
 		defer wg.Done()
 		calls.runReadProjectionService(ctx, local)
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		runProjectionService(ctx, "watch", calls.RunWatchProjections, calls.EnableWatchProjections, calls.watches.clear, local.WatchProjectionResult)
 	}()
 	if deps.Tailnet != nil {
 		wg.Add(1)
@@ -309,6 +319,14 @@ func Handler(calls *Calls, pool *pgxpool.Pool, local ...*service.Readiness) http
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(calls.ReadProjectionStatus())
+	})
+	mux.HandleFunc("GET /v1/watch-status", func(w http.ResponseWriter, r *http.Request) {
+		if _, err := calls.auth.authenticate(r.Header); err != nil {
+			writeError(w, err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(calls.WatchProjectionStatus())
 	})
 	if len(local) > 0 {
 		service.RegisterLocalProbes(mux, pool, local[0])

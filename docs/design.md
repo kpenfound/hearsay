@@ -354,13 +354,63 @@ Exposed over MCP and HTTP. Deliberately small.
 |`get_l1(id)`, `get_l0(id)`|Follow a pointer|
 |`get_session(assertion)`|Follow an assertion event to its ordered agent-session trace and audits|
 |`search(scope, query, limit?, since?, until?)`|Hybrid retrieval over L1 (embeddings, full text, rank fusion). Full text matches a document's `raw_text` and its distilled summary and outcome, so a distillation is found with no `embed` tier. `since` and `until` (RFC 3339) keep the documents created before `until` and last active at or after `since`; a malformed timestamp or `since` later than `until` is refused as invalid (400, code `invalid_request`). Returns documents, not answers, and `truncated`. See [Search](#search)|
-|`watch(scope, filter)`|Subscribe to new events on a scope once distilled. Notification only; consumers decide what to do. The per-document debounce can add up to the maximum delay before distillation becomes due, on top of window admission and distillation time|
+|`watch(scope, filter, after?)`|Subscribe to events on a scope from the latest completed window. Notifications contain handles only. Failed or late windows increase notification age|
 |`assert(topic, position, evidence)`|Write a stance as an L0 event. Agents are principals|
 |`decide(decision_id, action, stance_id \| gesture_id)`|A person's own ratify, demote or undo of one stance, optionally carried by an agent. Writes the gesture ledger, no L0 event, and calls no model ([The `decide` call](#the-decide-call))|
 |`coverage(event_ids)`|Whether Hearsay covers each of up to 100 conversation message events: `pending`, `covered` with the ids of the current documents citing it, or `excluded`. Decided from the published distillation record, the current documents and deletions; holds no state and calls no model ([The `coverage` call](#the-coverage-call))|
 |`delete(event_ids, idempotency_id)`|The configured owner of a conversation source deletes messages of it, directly or with that source's agent carrying the request. Every revision of each named message is redacted through the operator deletion, under one deletion record and one `deletion` event, atomically and idempotently. Calls no model ([The `delete` call](#the-delete-call))|
 
 Pinning and topic merges are human actions taken in the tools people already use (see Human feedback loop). So are ratification and demotion there; `decide` is how an agent carries a person's own ratify, demote or undo of a stance.
+
+### The `watch` call
+
+Pass the returned opaque `w1` cursor as `after` to continue in feed order.
+Omitting it starts from the authoritative current moment, including the existing
+rule that transactions still open then can appear after they commit. A malformed
+cursor returns 400. Notifications keep only event, kind, source, time and document
+handles, oldest first, at most 100 per response. Source and kind filters, extension
+base kinds, hidden Work entities, current ACLs, effective reach and agent subscribe
+rights apply before retention. Each retained request binds the authenticated human,
+agent, session and trusted authorization stamp. Watch notifications require no
+additional audit; following their handles uses the read and audit contracts.
+
+The API registers `api-watches` as required projection work. Preparation captures
+a stable feed boundary no later than the distiller's committed cursor and refuses
+unfinished distillation in that range. It refreshes retained scope/filter requests
+with the existing authorized readers. The candidate history remains separate
+until the matching completed window, generation and ownership fence publish.
+A small durable control record retains the completed and candidate boundaries;
+it contains no notifications or knowledge. Restart can recover the completed
+boundary while rebuilding disposable histories from Postgres. A missing or
+incompatible completed boundary refuses serving until admitted recovery can
+establish it. A failed preparation never advances the completed boundary.
+
+Each serving and preparation bank is independently limited to 128 requests and
+8 MiB, with at most 512 notifications per history. At most 128 active watches
+wait in one API process; excess calls return 503. Requests unused for 30 minutes
+expire on lookup or preparation; refreshing a window does not extend their life.
+Retained cursor ranges wait
+on local notifications for up to 25 seconds without any Postgres operation,
+including reach and session lookup. Private durable generation and authorization
+subscriptions supply those wakeups when processes run separately. Request
+cancellation and API shutdown release the waiters.
+
+A restart, evicted request or cursor outside retained history uses authoritative
+catch-up, labeled `watch_cache_miss` in database accounting. Catch-up stops at the
+completed feed boundary, preserves the supplied cursor's committed-transaction
+exclusions and pages oldest first. It never moves a cursor to an evicted history's
+floor or announces a later unfinished window. Retained idle calls do not repeat
+catch-up. Responses include `freshness.generation`, `completed_at` and
+`age_seconds`; no completed generation has a zero completion time.
+
+Every protected watch delivery retains the authorization publication permit
+through transport write and flush. Revocation or loss of trusted control cancels
+active waits and refuses buffered delivery. Deletion and policy redaction epochs
+purge both banks, including retained scope/filter arguments, even after a missed
+invalidation notification. Refresh preserves each request's admission redaction
+epoch and checks it under the watch mutex before storing prepared data.
+Authenticated `GET /v1/watch-status` reports local entries, bytes, waiters, limits,
+hits, misses and the last observed completed generation without database access.
 
 ### Search
 

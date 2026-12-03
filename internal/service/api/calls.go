@@ -101,23 +101,24 @@ type Tool struct {
 // interface serves verbatim. That is what makes the same request over MCP and
 // HTTP byte-identical — there is one encoding, and it happens here.
 type Calls struct {
-	security             *authorization.Authority
-	db                   DB
-	docs                 *l1.Store
-	events               *l0.Store
-	graph                *l2.Store
-	pool                 *pgxpool.Pool
-	repo                 config.Repo
-	authority            config.Authority
-	assembler            *bundle.Assembler
-	cache                *readCache
-	resolver             *principal.Resolver
-	auth                 *authenticator
-	embedder             l1.Embedder
-	sessionSources       []string
-	watchWait, watchPoll time.Duration
-	stopping             chan struct{}
-	stopOnce             sync.Once
+	security       *authorization.Authority
+	db             DB
+	docs           *l1.Store
+	events         *l0.Store
+	graph          *l2.Store
+	pool           *pgxpool.Pool
+	repo           config.Repo
+	authority      config.Authority
+	assembler      *bundle.Assembler
+	cache          *readCache
+	watches        *watchCache
+	resolver       *principal.Resolver
+	auth           *authenticator
+	embedder       l1.Embedder
+	sessionSources []string
+	watchWait      time.Duration
+	stopping       chan struct{}
+	stopOnce       sync.Once
 }
 
 // DB is what the call layer runs on: a pool, in whose transactions `assert`
@@ -156,13 +157,13 @@ func NewCalls(q DB, repo config.Repo, embedder l1.Embedder) (*Calls, error) {
 		graph:          graph,
 		assembler:      bundle.New(q).WithDirectiveSources(repo, resolver).WithAuthority(repo.Authority),
 		cache:          newReadCache(),
+		watches:        newWatchCache(),
 		authority:      repo.Authority,
 		resolver:       resolver,
 		auth:           auth,
 		embedder:       embedder,
 		sessionSources: sessionSources,
 		watchWait:      DefaultWatchWait,
-		watchPoll:      DefaultWatchPoll,
 		stopping:       make(chan struct{}),
 	}, nil
 }
@@ -195,7 +196,7 @@ var calls = []call{
 		schema(`{"query":{"type":"string"},"scope":{"type":"string","description":"an entity id to search within"},"limit":{"type":"integer"},"since":{"type":"string","description":"RFC 3339: only documents last active at or after this time"},"until":{"type":"string","description":"RFC 3339: only documents created before this time"}}`, "query")}, search},
 	{Tool{"traverse", "Traverse typed graph edges, returning ids plus one line per node. Follows the topic ledger and is access-filtered at every hop. Continue with get_bundle for an entity briefing, stance_history for a topic's positions and provenance, or get_l1 for a document. Principals are terminal; L0 is excluded.",
 		schema(`{"start":{"type":"array","minItems":1,"maxItems":10,"items":{"type":"object","properties":{"type":{"type":"string","enum":["entity","topic","stance","document"]},"id":{"type":"string"}},"required":["type","id"],"additionalProperties":false}},"steps":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"object","properties":{"edge":{"type":"string","enum":["part_of","has_part","topics","about","documents","scope","anchors","owners","stances","topic","evidence","cited_by","supersedes","superseded_by","author","participants"]},"depth":{"type":"string","description":"n or m..n, default 1; at most 6 on part_of, has_part, supersedes, superseded_by"},"where":{"type":"object","description":"Target filters: entity type/state; document kind/class/state/since; topic tier/since; stance current/since. since is RFC3339; current is boolean; other values are strings."}},"required":["edge"],"additionalProperties":false}},"limit":{"type":"integer","minimum":1,"maximum":200,"default":50}}`, "start", "steps")}, traverse},
-	{Tool{"watch", "Long-poll for new events on a scope: the L0 events after the cursor whose L1 documents are about the scope or an entity under it, oldest first, once they are distilled. The debounce can add up to the maximum delay before a document's distillation becomes due, on top of worker poll and distillation time. A notification is an event id, kind, source, time and document id, and no content. With none to return it waits up to 25 seconds and returns an empty list. Pass the returned cursor as after next time; omit after to start from now. An agent needs class orchestrator or above.",
+	{Tool{"watch", "Long-poll for new events on a scope: the L0 events after the cursor whose L1 documents are about the scope or an entity under it, oldest first, from the latest completed processing window. Notifications wait for successful distillation and generation publication; a delayed or failed window can increase their age. A notification is an event id, kind, source, time and document id, and no content. With none to return it waits up to 25 seconds and returns an empty list. Pass the returned cursor as after next time; omit after to start from now. Restart or evicted history uses authoritative catch-up through the completed feed boundary. An agent needs class orchestrator or above.",
 		schema(`{"scope":{"type":"string","description":"the entity id to watch"},"filter":{"type":"object","properties":{"kinds":{"type":"array","items":{"type":"string"}},"sources":{"type":"array","items":{"type":"string"}}},"additionalProperties":false,"description":"only these event kinds and sources; an empty list is every one"},"after":{"type":"string","description":"the cursor the previous watch returned"}}`, "scope")}, watch},
 	{Tool{"assert", "Propose a position on an existing topic, citing the L1 documents it rests on. Only an agent of class worker or above may; the stance is appended by the assertion worker, ranks as class agent and does not ratify on its own under the default authority policy. Returns the id of the L0 assertion event; repeating a request returns the same id and writes nothing more.",
 		schema(`{"topic":{"type":"string","description":"an existing topic id, from a bundle's topic_id"},"position":{"type":"string","description":"the position, at most 2000 bytes"},"evidence":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":32,"description":"L1 document ids the position rests on; the caller must be able to read every one"}}`, "topic", "position", "evidence")}, assertStance},
@@ -254,6 +255,9 @@ func (c *Calls) Call(ctx context.Context, caller Caller, name string, args json.
 		ctx = context.WithValue(ctx, responseKey{}, marker)
 	}
 	marker.stamp = stamp
+	if name == "watch" {
+		return c.callWatch(ctx, caller, args, stamp)
+	}
 	evaluation, refreshing := ctx.Value(readEvaluationKey{}).(*readEvaluation)
 	if !refreshing {
 		evaluation = &readEvaluation{}
@@ -273,11 +277,6 @@ func (c *Calls) Call(ctx context.Context, caller Caller, name string, args json.
 			return body, err
 		}
 		evaluation.deferAudit = true
-	}
-	if c.security != nil && name == "watch" {
-		var stop func()
-		ctx, stop = c.security.Observe(ctx, stamp)
-		defer stop()
 	}
 	reader, err := c.readerFor(ctx, caller)
 	if errors.Is(context.Cause(ctx), authorization.ErrUnsafe) {

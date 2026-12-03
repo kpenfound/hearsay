@@ -215,24 +215,28 @@ func (c *Calls) RunReadProjections(ctx context.Context) error {
 }
 
 func (c *Calls) runReadProjectionService(ctx context.Context, local *service.Readiness) {
+	runProjectionService(ctx, "read", c.RunReadProjections, c.EnableReadProjections, func() { c.cache.clear(true) }, local.ReadProjectionResult)
+}
+
+func runProjectionService(ctx context.Context, name string, run service.RunFunc, enable func(context.Context) error, clear func(), report func(error)) {
 	for ctx.Err() == nil {
-		err := c.RunReadProjections(ctx)
+		err := run(ctx)
 		if ctx.Err() != nil {
 			return
 		}
-		c.cache.clear(true)
-		local.ReadProjectionResult(err)
-		telemetry.Logger(ctx).ErrorContext(ctx, "read projection service stopped", "error", err)
+		clear()
+		report(err)
+		telemetry.Logger(ctx).ErrorContext(ctx, "projection service stopped", "projection", name, "error", err)
 		for ctx.Err() == nil {
 			select {
 			case <-ctx.Done():
 				return
 			case <-time.After(time.Second):
 			}
-			if err := c.EnableReadProjections(ctx); err != nil {
+			if err := enable(ctx); err != nil {
 				continue
 			}
-			local.ReadProjectionResult(nil)
+			report(nil)
 			break
 		}
 	}
