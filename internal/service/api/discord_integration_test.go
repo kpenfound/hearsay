@@ -50,6 +50,8 @@ type discordWorld struct {
 	key                 ed25519.PrivateKey
 	edits               chan string
 	seq                 int
+	repo                config.Repo
+	app                 *discord.App
 }
 
 var discordUsers = map[string]string{"kyle": "11", "sam": "12", "viv": "13", "shed": "14", "nobody": "99"}
@@ -148,6 +150,7 @@ func newDiscordWorld(t *testing.T) *discordWorld {
 	w.vault = open(w.scope, "the vault key", kyleOnly)
 	w.elsewhere = open("source:"+w.src, "the lock elsewhere", public)
 
+	w.repo, w.app = repo, app
 	w.interactions, err = api.NewInteractions(pool, repo, app)
 	if err != nil {
 		t.Fatal(err)

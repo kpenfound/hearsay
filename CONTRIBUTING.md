@@ -367,6 +367,15 @@ runs it alone, and `dagger check` runs it with every other test, so the gate
 holds the path on every commit. It is not run through `qa`, whose image carries
 the binary and no Go toolchain.
 
+The separate services have theirs (`cmd/hearsay/services_*_integration_test.go`):
+connectors, distiller, assertion worker and API as four processes over one
+retained inbox, the private HTTP boundary and a Postgres proxy for each, so a test
+can count a process's connections, cut it off or kill it. `--go-test` runs one by
+name, as `--go-test=TestSeparateServicesLeavePostgresIdle`.
+`TestCompareDatabaseAccess` is skipped in checks and runs through
+`dagger api call hearsay compare`. [docs/quiet-postgres.md](docs/quiet-postgres.md)
+records what the measuring ones showed.
+
 The owner-decision call has its own: `TestDecideEndToEnd` runs `hearsay all`,
 decides a stance as the owner over HTTP and over MCP with an agent carrying
 the decision, and reads each result back through `stance_history`,

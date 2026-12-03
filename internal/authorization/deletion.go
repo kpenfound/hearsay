@@ -10,6 +10,7 @@ import (
 
 // DeletionReceipt proves that the exact source deletion receipt has resolved.
 // An operator deletion has no source receipt and must supply its own journal proof.
+// An abandoned acceptance is proven to have no unresolved receipt, and returns none.
 func (a Authority) DeletionReceipt(ctx context.Context, fence Fence) (inbox.Receipt, error) {
 	head, _, err := a.load(ctx)
 	if err != nil {
@@ -28,6 +29,9 @@ func (a Authority) DeletionReceipt(ctx context.Context, fence Fence) (inbox.Rece
 	}
 	if err := json.Unmarshal(binding.Data, &accepted); err != nil {
 		return inbox.Receipt{}, fmt.Errorf("decoding deletion receipt: %w", err)
+	}
+	if accepted.Receipt == "" {
+		return inbox.Receipt{}, nil
 	}
 	record, err := a.Backend.LookupReceipt(ctx, accepted.Owner, accepted.Receipt)
 	if err != nil {

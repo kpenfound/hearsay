@@ -442,6 +442,7 @@ retained inbox bind to its digest; mismatched peers and an owner opening a store
 with another digest are refused. Reverting only one pod or editing a mounted
 ConfigMap leaves the deployment unavailable. Never edit inbox metadata, discard
 its file, or clear authorization/deletion fences to make a new config start.
+Direct database permission or policy edits need the same stop.
 
 Validate the proposed configuration before maintenance:
 
@@ -449,14 +450,67 @@ Validate the proposed configuration before maintenance:
 docker run --rm -v "$PWD/config:/etc/hearsay:ro" "$HEARSAY_IMAGE" config validate /etc/hearsay
 ```
 
-A restart with the original configuration and retained storage is supported.
-The CLI cannot migrate a retained inbox to another configuration digest.
-Changing a configuration digest requires a supported state transition that
-preserves receipt identities, checkpoints, security obligations and the active
-window; a restart alone cannot perform that transition. Keep the original
-configuration with each backup and recover using it if a changed config is
-refused. Direct database permission or policy edits require quiescing all readers
-and the supported invalidation procedure before any service resumes.
+A restart with the original configuration and retained storage needs nothing
+else. To start with a changed one, stop every service and move the retained inbox
+to it with `hearsay reconfigure`. Never edit only one service's copy: the change
+also decides who may read what, so it takes effect for the whole deployment at
+once.
+
+`reconfigure` takes the exclusive storage lock, so it refuses while an owner runs.
+It needs the previous configuration, the next one, the owner's storage settings,
+the same deployment identity and database URL as the services, and
+`--services-stopped` as your confirmation that all four are stopped everywhere.
+Storage cannot see a client that is still running; its private requests are
+refused after the move, but stop it first. In one local transaction, held under
+the authoritative commit barrier, it:
+
+- keeps every pending event and audit, receipt and deduplication identity, source
+  checkpoint, deletion and re-sync obligation, and the active window's identity
+  and cutoff, which restarts from ingestion;
+- ends the reservations and execution leases of the stopped processes, and
+  advances the ownership fence so that none of them can commit;
+- starts trust over. The changed configuration is no evidence that access lists
+  are reconciled: startup fences every retained source record and obligation
+  again, and reads and watches are refused until a processing window under the
+  new configuration has verified every source of both configurations.
+
+The result is one JSON object: `applied`, the `from` and `to` digests, the
+reservations `released` and the records `pending`. Interrupting it before the
+commit leaves the storage bound to the previous configuration and after it to the
+next; run the same command again to find out, and `applied` is `false` when it
+had already moved. It refuses, and changes nothing, while a source that the next
+configuration does not host, hosts as another type or no longer allows a container
+of still has accepted records or an unsettled deletion or re-sync. Drain first
+with the previous configuration ([Drain and rollback](#drain-and-rollback)), or
+keep that source until its work settles. Records already in Postgres stay when a
+source is removed; [delete](design.md#deletion-and-provenance) them if they should
+not.
+
+With Compose, keeping the configuration the storage is bound to:
+
+```sh
+docker compose stop -t 60 api distiller assert-worker
+docker compose stop -t 60 connectors
+cp -R config config.previous                 # before editing config/
+"${EDITOR:-vi}" config/hearsay.yaml
+docker run --rm -v "$PWD/config:/etc/hearsay:ro" "$HEARSAY_IMAGE" config validate /etc/hearsay
+docker compose run --rm --no-deps -v ./config.previous:/etc/hearsay-previous:ro connectors \
+  reconfigure --previous-config /etc/hearsay-previous --services-stopped
+docker compose up -d --wait
+docker compose exec -T api hearsay window-status | jq '{state, security, last_successful}'
+```
+
+Repeat the last command until `security.fences` is empty and a generation has
+completed; reads answer 503 until then. Take the paired backup of
+[Storage and recovery](#storage-and-recovery) before the move. To roll back, stop
+the services, exchange the two directories and run the same steps: it is another
+move, and it keeps what was accepted in between. Restoring the old inbox instead
+would lose that.
+
+`--source` repeats the connectors process's own `--source` selection when it has
+one. Running the command with both paths naming the configuration in force
+recovers a deployment whose stopped processes left reservations behind, such as a
+client host that was lost, without changing anything else.
 
 A private token rotation keeps the same configuration files and deployment
 identity. Stop all four services, replace the token in `.env` or the referenced
@@ -770,10 +824,31 @@ scale to zero. If pod deletion times out, resolve it before continuing; do not
 force another owner onto the claim or delete the volume to unblock attachment.
 
 Keep `control.deployment`, release/claim names and configuration unchanged for
-replacement. Read [Changing configuration](#changing-configuration) before changing
-`config.hearsayYaml`, `config.files`, an externally managed `config.volume`, or
-`config.digest`. Config checksums and digest annotations detect a requested
-restart; they do not migrate durable configuration/security state.
+replacement. Config checksums and digest annotations detect a requested restart;
+they do not move the retained inbox. An upgrade that changes `config.hearsayYaml`,
+`config.files` or what `config.volume` holds runs `hearsay reconfigure` as a
+pre-upgrade hook ([Changing configuration](#changing-configuration)). Keep a copy
+of the configuration in force, scale all four Deployments to zero as above, then
+name the copy for that one upgrade:
+
+```sh
+kubectl create configmap hearsay-config-previous \
+  --from-file=hearsay.yaml=config.previous/hearsay.yaml
+helm upgrade hearsay deploy/helm/hearsay -f values.yaml \
+  --set-file config.hearsayYaml=config/hearsay.yaml \
+  --set reconfigure.previousConfig.configMap.name=hearsay-config-previous \
+  --wait --timeout 10m
+kubectl logs job/hearsay-reconfigure
+kubectl exec deploy/hearsay-api -- hearsay window-status
+```
+
+A copy of the directory form needs its files at their paths, which a ConfigMap
+gives through `items`: set `reconfigure.previousConfig` to the volume source the
+Deployments mounted. The Job mounts the inbox claim and fails, leaving the release
+as it was, while an owner still holds it or the move is refused. Leave
+`reconfigure.previousConfig` out of the next upgrade. With an external
+`config.volume`, put the next configuration under a new name and point the value
+at it, so the previous one stays readable.
 
 A Secret change does not recreate pods. Stop all four, replace the Secret and
 restart through the sequence above. `kubectl rollout restart` alone does not
@@ -1027,6 +1102,6 @@ and routine probes should perform no Postgres operations. Pools retain zero
 minimum idle connections with a 30-second expiry target and a cleanup cadence;
 measure actual socket closure rather than assuming the setting proves it.
 These local observations do not establish live Neon suspension, billing reduction
-or a savings percentage. The full runtime comparison and live Neon measurement
-procedure must account for the deployment's actual autosuspend timeout and every
-other client of that database.
+or a savings percentage. [Measuring when Hearsay uses Postgres](quiet-postgres.md)
+compares a quiet interval across the processes and correlates it with a Neon
+compute's suspensions under its actual autosuspend timeout.

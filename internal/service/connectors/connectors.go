@@ -35,6 +35,7 @@ import (
 	"github.com/kpenfound/hearsay/internal/connector/ingress"
 	"github.com/kpenfound/hearsay/internal/control"
 	"github.com/kpenfound/hearsay/internal/db"
+	"github.com/kpenfound/hearsay/internal/httpserver"
 	"github.com/kpenfound/hearsay/internal/inbox"
 	"github.com/kpenfound/hearsay/internal/l0"
 	"github.com/kpenfound/hearsay/internal/l2"
@@ -50,8 +51,6 @@ const Name = "connectors"
 // its own health when nothing says otherwise.
 const DefaultListen = ":8081"
 
-const shutdownGrace = 5 * time.Second
-
 // Deps are the dependencies the process builds and hands to [Run].
 type Deps struct {
 	// Readiness receives local stage and dependency reports. Nil creates one for this run.
@@ -60,6 +59,8 @@ type Deps struct {
 	Control inbox.Backend
 	// WindowClock supplies scheduling time; nil uses the common production clock.
 	WindowClock window.Clock
+	// WindowStageTimeout bounds each admitted stage; zero uses the coordinator's default.
+	WindowStageTimeout time.Duration
 	// RunIngestion drives explicitly admitted cutoff replay; nil admits no replay.
 	RunIngestion func(context.Context, *ingress.Drainer) error
 	// RunSources admits authoritative collection after captured ingestion has drained.
@@ -139,7 +140,8 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 		local.SetCommitBarrier(db.CommitBarrier(deps.Pool))
 	}
 
-	if err := windowRunners(ctx, cfg, &deps, hostRun != nil); err != nil {
+	access := &hostedAccess{}
+	if err := windowRunners(ctx, cfg, &deps, access, hostRun != nil); err != nil {
 		return err
 	}
 
@@ -161,7 +163,7 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 	if err != nil {
 		return err
 	}
-	if err := secureDeps(ctx, digest, cfg.Repo.Sources, &deps); err != nil {
+	if err := secureDeps(ctx, digest, cfg.Control.Deployment, cfg.Repo.Sources, access, &deps); err != nil {
 		return err
 	}
 	sink, cursors, err := stores(deps)
@@ -209,6 +211,7 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 	if err != nil {
 		return errors.Join(err, listener.Close())
 	}
+	access.runtime = runtime
 
 	log.InfoContext(ctx, "connectors started",
 		"sources", len(sources), "listen", listener.Addr().String(), "config_digest", cfg.Repo.Digest)
@@ -245,6 +248,9 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 			writer := &ingress.PostgresWriter{Pool: deps.Pool}
 			fail("source work", deps.RunSources(ctx, func(ctx context.Context, fence uint64) error {
 				safety := authorization.Authority{Backend: deps.Control, Digest: digest}
+				if err := recoverOwner(ctx, safety, cfg.Control.Deployment, deps.Pool); err != nil {
+					return err
+				}
 				if err := safety.Reconcile(ctx); err != nil {
 					return err
 				}
@@ -284,7 +290,7 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 				return out, err
 			}}
 			safety := authorization.Authority{Backend: deps.Control, Digest: digest}
-			fail("ingestion", deps.RunIngestion(ctx, &ingress.Drainer{Backend: deps.Control, Writer: writer, Guard: deps.ReplayGuard, Reconcile: safety.Reconcile}))
+			fail("ingestion", deps.RunIngestion(ctx, &ingress.Drainer{Backend: deps.Control, Writer: writer, Guard: deps.ReplayGuard, Reconcile: reconcileAccepted(safety)}))
 		}()
 	}
 	if hostRun != nil {
@@ -299,7 +305,7 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 		defer wg.Done()
 
 		defer stopRuntime()
-		fail("http", serve(ctx, server, listener))
+		fail("http", httpserver.Serve(ctx, server, listener))
 	}()
 	go func() {
 		defer wg.Done()
@@ -368,29 +374,6 @@ func listen(ctx context.Context, deps Deps) (net.Listener, error) {
 		return nil, fmt.Errorf("listening on %s: %w", addr, err)
 	}
 	return listener, nil
-}
-
-func serve(ctx context.Context, server *http.Server, listener net.Listener) error {
-	done := make(chan error, 1)
-	go func() {
-		err := server.Serve(listener)
-		if errors.Is(err, http.ErrServerClosed) {
-			err = nil
-		}
-		done <- err
-	}()
-	select {
-	case err := <-done:
-		return err
-	case <-ctx.Done():
-	}
-
-	grace, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownGrace)
-	defer cancel()
-	if err := server.Shutdown(grace); err != nil {
-		return fmt.Errorf("shutting the HTTP server down: %w", err)
-	}
-	return <-done
 }
 
 // Select narrows the configured sources to the ones this process was asked to

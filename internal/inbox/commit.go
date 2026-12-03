@@ -2,10 +2,17 @@ package inbox
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	bolt "go.etcd.io/bbolt"
+)
+
+const (
+	commitBucket  = "commits"
+	commitEpoch   = "commit_epoch"
+	activeCommits = "commits_active"
 )
 
 type commitEntry struct {
@@ -13,36 +20,23 @@ type commitEntry struct {
 	Finished bool         `json:"finished"`
 }
 
-type commitLedger struct {
-	Epoch   uint64                 `json:"epoch"`
-	Entries map[string]commitEntry `json:"entries"`
+func loadCommit(tx *bolt.Tx, id string) (entry commitEntry, found bool, err error) {
+	v := tx.Bucket([]byte(commitBucket)).Get([]byte(id))
+	if v == nil {
+		return commitEntry{}, false, nil
+	}
+	return entry, true, decode(v, &entry)
 }
 
-func loadCommits(tx *bolt.Tx) (commitLedger, error) {
-	ledger := commitLedger{Entries: map[string]commitEntry{}}
-	if v := tx.Bucket([]byte("meta")).Get([]byte("commits")); v != nil {
-		if err := decode(v, &ledger); err != nil {
-			return ledger, err
-		}
+func (t *transaction) supersedeCommits() error {
+	epoch := number(t.Tx, commitEpoch)
+	if epoch == ^uint64(0) {
+		return ErrCapacity
 	}
-	if ledger.Entries == nil {
-		return ledger, ErrStorage
+	if err := t.clear(commitBucket); err != nil {
+		return err
 	}
-	return ledger, nil
-}
-
-func (l commitLedger) active() int {
-	n := 0
-	for _, r := range l.Entries {
-		if !r.Finished {
-			n++
-		}
-	}
-	return n
-}
-
-func saveCommits(tx *bolt.Tx, ledger commitLedger) error {
-	return putJSON(tx.Bucket([]byte("meta")), []byte("commits"), ledger)
+	return errors.Join(t.setNumber(commitEpoch, epoch+1), t.setNumber(activeCommits, 0))
 }
 
 // SetCommitBarrier installs the deployment's authoritative exclusion boundary before serving.
@@ -52,7 +46,7 @@ func (s *Store) SetCommitBarrier(barrier CommitBarrier) {
 	s.barrier = barrier
 }
 
-func (s *Store) transition(ctx context.Context, check func(*bolt.Tx) (bool, error), apply func(*bolt.Tx) error) error {
+func (s *Store) transition(ctx context.Context, check func(*transaction) (bool, error), apply func(*transaction) error) error {
 	select {
 	case s.handoff <- struct{}{}:
 	case <-ctx.Done():
@@ -60,34 +54,23 @@ func (s *Store) transition(ctx context.Context, check func(*bolt.Tx) (bool, erro
 	}
 	defer func() { <-s.handoff }()
 	pending := false
-	finish := func(tx *bolt.Tx) error {
-		ledger, err := loadCommits(tx)
-		if err != nil {
-			return err
-		}
-		if ledger.Epoch == ^uint64(0) {
-			return ErrCapacity
-		}
+	finish := func(tx *transaction) error {
 		if err := apply(tx); err != nil {
 			return err
 		}
-		if err := saveCommits(tx, commitLedger{Epoch: ledger.Epoch + 1, Entries: map[string]commitEntry{}}); err != nil {
+		if err := tx.supersedeCommits(); err != nil {
 			return err
 		}
-		return setNumber(tx, "handoff", 0)
+		return tx.setNumber("handoff", 0)
 	}
-	err := s.write(ctx, 0, func(tx *bolt.Tx) error {
+	err := s.write(ctx, 0, func(tx *transaction) error {
 		changed, err := check(tx)
 		if err != nil {
 			return err
 		}
-		ledger, err := loadCommits(tx)
-		if err != nil {
-			return err
-		}
-		if number(tx, "handoff") != 0 || (changed && ledger.active() > 0) {
+		if number(tx.Tx, "handoff") != 0 || (changed && number(tx.Tx, activeCommits) > 0) {
 			pending = true
-			return setNumber(tx, "handoff", 1)
+			return tx.setNumber("handoff", 1)
 		}
 		if changed {
 			return finish(tx)
@@ -104,7 +87,7 @@ func (s *Store) transition(ctx context.Context, check func(*bolt.Tx) (bool, erro
 		return ErrRecovery
 	}
 	err = barrier(ctx, s.opts.Deployment, func() error {
-		return s.write(ctx, 0, func(tx *bolt.Tx) error {
+		return s.write(ctx, 0, func(tx *transaction) error {
 			if _, err := check(tx); err != nil {
 				return err
 			}
@@ -150,23 +133,25 @@ func (s *Store) ReserveCommit(ctx context.Context, r CommitRequest) (CommitPermi
 		return CommitPermit{}, ErrInvalid
 	}
 	var permit CommitPermit
-	err := s.write(ctx, r.Fence, func(tx *bolt.Tx) error {
-		if err := checkCommitAssignment(tx, r); err != nil {
+	err := s.write(ctx, r.Fence, func(tx *transaction) error {
+		if err := checkCommitAssignment(tx.Tx, r); err != nil {
 			return err
 		}
-		ledger, err := loadCommits(tx)
+		permit = CommitPermit{CommitRequest: r, Deployment: s.opts.Deployment, Epoch: number(tx.Tx, commitEpoch)}
+		prior, found, err := loadCommit(tx.Tx, r.ID)
 		if err != nil {
 			return err
 		}
-		permit = CommitPermit{CommitRequest: r, Deployment: s.opts.Deployment, Epoch: ledger.Epoch}
-		if prior, ok := ledger.Entries[r.ID]; ok {
+		if found {
 			if prior.Permit != permit || prior.Finished {
 				return ErrFenced
 			}
 			return nil
 		}
-		ledger.Entries[r.ID] = commitEntry{Permit: permit}
-		return saveCommits(tx, ledger)
+		if err := tx.putJSON(commitBucket, []byte(r.ID), commitEntry{Permit: permit}); err != nil {
+			return err
+		}
+		return tx.setNumber(activeCommits, number(tx.Tx, activeCommits)+1)
 	})
 	if err != nil {
 		return CommitPermit{}, err
@@ -180,12 +165,11 @@ func (s *Store) ValidateCommit(ctx context.Context, p CommitPermit) error {
 		if err := checkCommitAssignment(tx, p.CommitRequest); err != nil {
 			return err
 		}
-		ledger, err := loadCommits(tx)
+		entry, found, err := loadCommit(tx, p.ID)
 		if err != nil {
 			return err
 		}
-		entry, ok := ledger.Entries[p.ID]
-		if !ok || entry.Permit != p || entry.Finished {
+		if !found || entry.Permit != p || entry.Finished {
 			return ErrFenced
 		}
 		return nil
@@ -194,14 +178,13 @@ func (s *Store) ValidateCommit(ctx context.Context, p CommitPermit) error {
 
 // ReleaseCommit records known transaction completion; uncertainty must retain the reservation.
 func (s *Store) ReleaseCommit(ctx context.Context, p CommitPermit) error {
-	return s.write(ctx, 0, func(tx *bolt.Tx) error {
-		ledger, err := loadCommits(tx)
+	return s.write(ctx, 0, func(tx *transaction) error {
+		entry, found, err := loadCommit(tx.Tx, p.ID)
 		if err != nil {
 			return err
 		}
-		entry, ok := ledger.Entries[p.ID]
-		if !ok {
-			if p.Deployment == s.opts.Deployment && p.Epoch < ledger.Epoch {
+		if !found {
+			if p.Deployment == s.opts.Deployment && p.Epoch < number(tx.Tx, commitEpoch) {
 				return nil
 			}
 			return ErrFenced
@@ -209,8 +192,13 @@ func (s *Store) ReleaseCommit(ctx context.Context, p CommitPermit) error {
 		if entry.Permit != p {
 			return ErrFenced
 		}
+		if entry.Finished {
+			return nil
+		}
 		entry.Finished = true
-		ledger.Entries[p.ID] = entry
-		return saveCommits(tx, ledger)
+		if err := tx.putJSON(commitBucket, []byte(p.ID), entry); err != nil {
+			return err
+		}
+		return tx.setNumber(activeCommits, number(tx.Tx, activeCommits)-1)
 	})
 }

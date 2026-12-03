@@ -306,8 +306,7 @@ func (c *Calls) Call(ctx context.Context, caller Caller, name string, args json.
 	}
 	if caller.Session != "" && isHandleCall(name) {
 		if auditErr := c.auditHandle(ctx, caller, reader, name, args, result, err); auditErr != nil {
-			telemetry.Logger(ctx).ErrorContext(ctx, "handle audit failed", "call", name, "error", auditErr)
-			return nil, errInternal
+			return nil, auditRefusal(ctx, name, auditErr)
 		}
 	}
 	if err != nil {
@@ -353,7 +352,7 @@ func (c *Calls) Call(ctx context.Context, caller Caller, name string, args json.
 			return nil, errInternal
 		}
 		if err := c.commitReadAudit(ctx, caller, evaluation.audit, served); err != nil {
-			return nil, errInternal
+			return nil, auditRefusal(ctx, name, err)
 		}
 		if err := c.retainRead(ctx, readEntry{key: key, request: request, body: body, audit: evaluation.audit, stamp: stamp, fresh: true}, generation); err != nil {
 			return nil, err
@@ -597,6 +596,14 @@ func (c *Calls) auditHandle(ctx context.Context, caller Caller, reader l1.Reader
 		}
 	}
 	return c.appendAudit(ctx, caller, record)
+}
+
+func auditRefusal(ctx context.Context, name string, err error) *Error {
+	if errors.Is(err, authorization.ErrUnsafe) || errors.Is(err, errAuthority) {
+		return errAuthority
+	}
+	telemetry.Logger(ctx).ErrorContext(ctx, "auditing a read failed", "call", name, "error", err)
+	return errInternal
 }
 
 func (c *Calls) appendAudit(ctx context.Context, caller Caller, audit AuditRecord) error {

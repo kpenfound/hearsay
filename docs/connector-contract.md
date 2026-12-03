@@ -717,7 +717,30 @@ type QueuedControlPusher interface {
 type AcceptedReplayer interface {
     ReplayAccepted(context.Context, Sink, string, []byte) (inbox.Outcome, error)
 }
+
+type AccessClaimer interface {
+    AccessModel() AccessModel
+    AcceptedAccess(caller string, raw []byte) ([]AccessClaim, error)
+}
 ```
+
+#### Access claims
+
+A connector that accepts events between windows implements `AccessClaimer`. A
+claim names the source, container and artifact of each event replay will write,
+and the access list it will carry, either the list itself or the artifact whose
+current list it inherits. A request that replays into something other than its
+claim is a security bug: the runtime serves protected reads on the strength of
+it. Claim nothing when the list cannot be known before replay, and never for a
+tombstone, a deletion or a request owing a re-sync; those acceptances fence reads
+until a window has verified them. Requests of kind `ingest.event` are claimed by
+the runtime from the event itself.
+
+`AccessModel.Placed` promises that an artifact id names one container for ever.
+Without it the runtime compares artifacts one by one. `AccessModel.Domain` joins
+sources whose artifacts share identity or inherit each other's lists. A claim
+grants nothing; [the authorization contract](../internal/authorization/README.md#accept-events-that-change-no-access)
+defines what it is compared with and lists what each shipped source claims.
 
 `QueuedPusher` accompanies a source's `Pusher` interface. A durable runtime mounts
 its queued handler at `/hooks/<source id>` and its receipt paths beneath it.
@@ -2313,7 +2336,11 @@ The shipped runtime applies trusted local authorization guards to shared source
 acceptance, receipt replay and `Gate.RequestResync`. Authenticate, validate and
 check allowlists before invoking them. An accepted change with unproven source
 access fences serving before acknowledgement; tombstones and deletion requests
-retain deletion fences for their cleanup lifecycle. GitHub privatization
+retain deletion fences for their cleanup lifecycle. An event that
+[claims](#access-claims) access already verified for its container and artifact
+changes none and is accepted without a fence. A pending deletion does not refuse
+acceptance: the append applies nothing, and its replay waits for the admitted window
+and obeys the source's deletion rules. GitHub privatization
 establishes the container resync fence before its queued receipt. Stream resync
 requests and admitted exposure reconciliation use that same gate.
 

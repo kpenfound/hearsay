@@ -152,7 +152,9 @@ configuration repository.
 **At startup, once.** Every process reads it, validates it and either starts or
 refuses. Nothing polls, nothing watches, and there is no reload signal. A
 configuration change is a deploy: change the repository, let
-`hearsay config validate` gate the merge, roll the processes.
+`hearsay config validate` gate the merge, stop the processes, move the retained
+inbox with `hearsay reconfigure` and start them
+([Changing configuration](deploy.md#changing-configuration)).
 
 Every process logs `configuration loaded` at startup with a `config_digest`,
 which `hearsay config validate` prints too. Two processes reporting the same
@@ -2101,4 +2103,5 @@ See [deployment operation](deploy.md) for retained volume permissions, private
 credentials, maintenance replacement, drain, rollback and paired storage recovery.
 An existing inbox is bound to its configuration digest: an ordinary restart with
 a different digest is refused, and deleting or editing its metadata is not a
-configuration migration.
+configuration migration. `hearsay reconfigure` moves it, with every service
+stopped ([Changing configuration](deploy.md#changing-configuration)).

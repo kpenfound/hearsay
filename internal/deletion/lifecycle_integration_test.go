@@ -617,3 +617,146 @@ func TestDeletionWaitsForLateSourcePayloadCleanup(t *testing.T) {
 		})
 	}
 }
+
+// TestDeletionCompletesAmongArrivals keeps events arriving, through the private
+// boundary and an owner restart, while an operator deletion is pending and after its
+// boundary was captured. Arrivals neither delay it nor restore what it removed.
+func TestDeletionCompletesAmongArrivals(t *testing.T) {
+	for _, arrives := range []string{"before capture", "after capture"} {
+		t.Run(arrives, func(t *testing.T) {
+			ctx := t.Context()
+			pool := dbtest.Scratch(t, "deletion_arrivals")
+			repo := config.Repo{Principals: []principal.Principal{{ID: "pat", Kind: principal.KindHuman}}}
+			digest, err := repo.SecurityDigest()
+			if err != nil {
+				t.Fatal(err)
+			}
+			opts := inbox.Options{Directory: t.TempDir(), Deployment: "deletion", ConfigDigest: digest, MaxBytes: 1 << 24, MaxPending: 100, MaxPayload: 1 << 20, OutcomeRetention: time.Hour}
+			store, err := inbox.Open(ctx, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = store.Close() }()
+			credential, ident := strings.Repeat("d", 32), control.Identity{Deployment: opts.Deployment, ConfigDigest: digest}
+			handler, err := control.NewHandler(control.ServerOptions{Identity: ident, Backend: store, Credentials: map[string]control.Access{credential: {Service: true}}, MaxRequestBytes: 16 << 20})
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := httptest.NewServer(handler)
+			defer server.Close()
+			client, err := control.NewClient(server.URL, credential, ident)
+			if err != nil {
+				t.Fatal(err)
+			}
+			safety := authorization.Authority{Backend: client, Digest: digest}
+			if err := safety.Initialize(ctx); err != nil {
+				t.Fatal(err)
+			}
+			removed := connector.NewFake(connector.SourceConfig{ID: "source"}).NewEvent(connector.KindIssue, "issue", "private removed words")
+			if _, err := l0.New(pool).Append(ctx, removed); err != nil {
+				t.Fatal(err)
+			}
+			id := connector.EventID(removed.Source, removed.NativeID)
+			if _, err := deletion.ApplyFenced(ctx, pool, repo, safety, deletion.Request{ID: "del_arrivals", Selectors: []deletion.Selector{{Event: id}}, Operator: "pat", Reason: "forget"}); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := json.Marshal(removed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fresh := removed
+			fresh.NativeID, fresh.Payload.Artifact, fresh.Payload.Text = "other", "other", "unrelated words"
+			unrelated, err := json.Marshal(fresh)
+			if err != nil {
+				t.Fatal(err)
+			}
+			type arrival struct {
+				kind, identity string
+				payload        []byte
+				receipt        inbox.Receipt
+			}
+			arrivals := []*arrival{
+				{kind: ingress.EventKind, identity: "stale", payload: raw},
+				{kind: ingress.EventKind, identity: "unrelated", payload: unrelated},
+				{kind: "ingest.tracker", identity: "stale-request", payload: raw},
+				{kind: "ingest.tracker", identity: "unrelated-request", payload: unrelated},
+			}
+			arrive := func() {
+				t.Helper()
+				for _, a := range arrivals {
+					adapter := ingress.Adapter{Backend: client, Source: removed.Source, Kind: a.kind, Validate: func(string, []byte) error { return nil }, Guard: safety.AdmissionGuard}
+					if a.receipt, err = adapter.Accept(ctx, "source", a.identity, a.payload); err != nil {
+						t.Fatalf("accepting %s during the deletion: %v", a.identity, err)
+					}
+				}
+			}
+			if arrives == "before capture" {
+				arrive()
+			}
+			if err := deletion.Capture(ctx, safety, "cleanup", 0); err != nil {
+				t.Fatal(err)
+			}
+			if arrives == "after capture" {
+				arrive()
+			}
+			server.Close()
+			if err := store.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if store, err = inbox.Open(ctx, opts); err != nil {
+				t.Fatal(err)
+			}
+			safety.Backend = store
+			proof := []inbox.Change{{Namespace: "deletion.boundaries", Key: "cleanup", Expected: 1, CheckOnly: true}}
+			if err := deletion.Complete(ctx, pool, safety, "cleanup", proof, 0); err != nil {
+				t.Fatal(err)
+			}
+			pending, err := safety.Pending(ctx)
+			if err != nil || slices.ContainsFunc(pending, func(f authorization.Fence) bool { return f.Kind == authorization.Deletion }) {
+				t.Fatalf("arrivals delayed the deletion: %+v, %v", pending, err)
+			}
+			outcome := func(a *arrival) inbox.Record {
+				t.Helper()
+				record, err := store.LookupReceipt(ctx, ingress.Owner(removed.Source, "source"), a.receipt.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return record
+			}
+			if got := outcome(arrivals[0]); got.Outcome.Code != "deleted" || len(got.Payload) != 0 {
+				t.Fatalf("stale event after the deletion = %+v with %d payload bytes", got.Outcome, len(got.Payload))
+			}
+			for _, a := range arrivals[1:] {
+				if got := outcome(a); got.Outcome.Resolved() || len(got.Payload) == 0 {
+					t.Fatalf("%s after the deletion = %+v", a.identity, got.Outcome)
+				}
+			}
+			writer := &ingress.PostgresWriter{Pool: pool, Replay: func(ctx context.Context, tx pgx.Tx, _ string, env ingress.Envelope) (inbox.Outcome, error) {
+				var ev connector.Event
+				if err := json.Unmarshal(env.Payload, &ev); err != nil {
+					return inbox.Outcome{}, err
+				}
+				appended, err := l0.New(tx).Append(ctx, ev)
+				if err != nil {
+					return inbox.Outcome{}, err
+				}
+				if appended.Dropped != "" {
+					return inbox.Outcome{Status: inbox.Terminal, Code: "deleted", Reference: appended.ID}, nil
+				}
+				return inbox.Outcome{Status: inbox.Committed, Code: "stored", Reference: appended.ID}, nil
+			}}
+			drainer := ingress.Drainer{Backend: store, Writer: writer, Guard: safety.ReplayGuard, Reconcile: safety.Reconcile}
+			if result, err := drainer.DrainThrough(ctx, arrivals[3].receipt.Sequence, 0); err != nil || !result.Complete() {
+				t.Fatalf("replaying arrivals = %+v, %v", result, err)
+			}
+			for a, want := range map[*arrival]string{arrivals[1]: "stored", arrivals[2]: "deleted", arrivals[3]: "stored"} {
+				if got := outcome(a).Outcome.Code; got != want {
+					t.Errorf("%s replayed as %q, want %q", a.identity, got, want)
+				}
+			}
+			if _, err := l0.New(pool).Get(ctx, id); !errors.Is(err, l0.ErrDeleted) {
+				t.Fatalf("removed event after replay = %v", err)
+			}
+		})
+	}
+}

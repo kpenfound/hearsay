@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/kpenfound/hearsay/internal/connector"
+	"github.com/kpenfound/hearsay/internal/connector/ingress"
 	"github.com/kpenfound/hearsay/internal/inbox"
 )
 
@@ -60,7 +61,44 @@ func (a Authority) sourceComplete(ctx context.Context, completion SourceCompleti
 	}
 }
 
-// SourceCompletions lists still-pending obligations whose source work has settled.
+func (a Authority) earlier(ctx context.Context, completions []SourceCompletion) (func(SourceCompletion) bool, error) {
+	var through uint64
+	for _, c := range completions {
+		through = max(through, c.Fence.Through)
+	}
+	oldest := map[string]uint64{}
+	var after uint64
+	for through > after {
+		records, err := a.Backend.PendingThrough(ctx, through, after, 128)
+		if err != nil {
+			return nil, fmt.Errorf("reading earlier source work: %w", err)
+		}
+		if len(records) == 0 {
+			break
+		}
+		for _, record := range records {
+			after = record.Receipt.Sequence
+			if !strings.HasPrefix(record.Kind, "ingest.") {
+				continue
+			}
+			env, err := ingress.Decode(record)
+			if err != nil {
+				return nil, err
+			}
+			if _, ok := oldest[env.Source]; !ok {
+				oldest[env.Source] = record.Receipt.Sequence
+			}
+		}
+	}
+	return func(c SourceCompletion) bool {
+		source, _, _ := strings.Cut(c.Fence.Scope, "/")
+		first, ok := oldest[source]
+		return ok && first <= c.Fence.Through
+	}, nil
+}
+
+// SourceCompletions lists still-pending obligations whose source work has settled,
+// together with every record of that source accepted before them.
 // Callers must select work belonging to their admitted ingestion/source boundary.
 func (a Authority) SourceCompletions(ctx context.Context) ([]SourceCompletion, error) {
 	head, _, err := a.load(ctx)
@@ -74,12 +112,18 @@ func (a Authority) SourceCompletions(ctx context.Context) ([]SourceCompletion, e
 		}
 		out = append(out, completion)
 	}
+	earlier, err := a.earlier(ctx, out)
+	if err != nil {
+		return nil, err
+	}
+	out = slices.DeleteFunc(out, earlier)
 	slices.SortFunc(out, func(a, b SourceCompletion) int { return strings.Compare(a.Fence.ID, b.Fence.ID) })
 	return out, nil
 }
 
 // CaptureSources durably captures selected settled tokens before derived processing.
 // Reusing an identity returns the same boundary; changing its selected tokens is refused.
+// A boundary captured under retired trust proves nothing and is captured again.
 // Pending deletion, failed acceptance and uncompleted source work cannot be captured.
 func (a Authority) CaptureSources(ctx context.Context, id string, fences []Fence) (SourceBoundary, error) {
 	if id == "" {
@@ -101,13 +145,14 @@ func (a Authority) CaptureSources(ctx context.Context, id string, fences []Fence
 		if err != nil {
 			return SourceBoundary{}, err
 		}
+		var prior SourceBoundary
 		if raw.Version != 0 {
-			var prior SourceBoundary
 			if err := json.Unmarshal(raw.Data, &prior); err != nil {
 				return SourceBoundary{}, fmt.Errorf("decoding security boundary: %w", err)
 			}
-			if prior.ID != id || prior.Stamp.TrustID != head.TrustID || prior.Stamp.Digest != head.Digest ||
-				len(prior.Sources) != len(fences) {
+		}
+		if raw.Version != 0 && prior.Stamp.TrustID == head.TrustID {
+			if prior.ID != id || prior.Stamp.Digest != head.Digest || len(prior.Sources) != len(fences) {
 				return SourceBoundary{}, inbox.ErrConflict
 			}
 			for i, completion := range prior.Sources {
@@ -128,13 +173,20 @@ func (a Authority) CaptureSources(ctx context.Context, id string, fences []Fence
 			}
 			boundary.Sources = append(boundary.Sources, completion)
 		}
+		earlier, err := a.earlier(ctx, boundary.Sources)
+		if err != nil {
+			return SourceBoundary{}, err
+		}
+		if slices.ContainsFunc(boundary.Sources, earlier) {
+			return SourceBoundary{}, ErrUnsafe
+		}
 		data, err := json.Marshal(boundary)
 		if err != nil {
 			return SourceBoundary{}, fmt.Errorf("encoding security boundary: %w", err)
 		}
 		_, err = a.Backend.Accept(ctx, inbox.Batch{Changes: []inbox.Change{
 			{Namespace: namespace, Key: key, Expected: version, CheckOnly: true},
-			{Namespace: "authorization.boundaries", Key: id, Data: data},
+			{Namespace: "authorization.boundaries", Key: id, Expected: raw.Version, Data: data},
 		}})
 		if errors.Is(err, inbox.ErrConflict) {
 			continue

@@ -10,6 +10,7 @@ import (
 )
 
 // SourceBoundaryFor returns the immutable capture, including after partial completion.
+// A capture made under retired trust does not exist for the current one.
 func (a Authority) SourceBoundaryFor(ctx context.Context, id string) (SourceBoundary, error) {
 	head, _, err := a.load(ctx)
 	if err != nil {
@@ -26,7 +27,10 @@ func (a Authority) SourceBoundaryFor(ctx context.Context, id string) (SourceBoun
 	if err := json.Unmarshal(raw.Data, &boundary); err != nil {
 		return SourceBoundary{}, fmt.Errorf("decoding captured source boundary: %w", err)
 	}
-	if boundary.ID != id || boundary.Stamp.TrustID != head.TrustID || boundary.Stamp.Digest != head.Digest {
+	if boundary.Stamp.TrustID != head.TrustID {
+		return SourceBoundary{}, inbox.ErrNotFound
+	}
+	if boundary.ID != id || boundary.Stamp.Digest != head.Digest {
 		return SourceBoundary{}, ErrUnsafe
 	}
 	return boundary, nil

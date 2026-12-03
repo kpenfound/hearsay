@@ -18,7 +18,7 @@ import (
 func operationID(env ingress.Envelope) string {
 	raw, _ := json.Marshal(env)
 	sum := sha256.Sum256(raw)
-	return "ingress-" + hex.EncodeToString(sum[:])
+	return ingressID + hex.EncodeToString(sum[:])
 }
 
 func securityKind(env ingress.Envelope) Kind {
@@ -42,33 +42,45 @@ func securityKind(env ingress.Envelope) Kind {
 }
 
 // AdmissionGuard establishes security invalidation before accepting unproven source visibility.
-// Conversation ACLs are fixed by the configuration digest; they need only deletion exclusion.
+// Conversation ACLs are fixed by the configuration digest, and a request proven to
+// leave access unchanged changes none; neither needs a fence. The append itself
+// applies nothing, so a pending deletion admits it and excludes its replay.
 func (a Authority) AdmissionGuard(ctx context.Context, env ingress.Envelope, accept func(context.Context) (inbox.Receipt, error)) (inbox.Receipt, error) {
-	var fences []Fence
-	if env.Kind != "ingest.conversation" {
-		f, err := a.Begin(ctx, operationID(env), env.Source, securityKind(env))
-		if err != nil && !errors.Is(err, inbox.ErrFenced) {
-			return inbox.Receipt{}, err
+	for range accessAttempts {
+		proven, err := a.routine(ctx, env)
+		if errors.Is(err, errNoProof) {
+			break
 		}
-		if err == nil {
-			fences = append(fences, f)
-		}
-	}
-	allowed := append([]Fence(nil), fences...)
-	if control.Admitted(ctx) {
-		pending, err := a.Pending(ctx)
 		if err != nil {
 			return inbox.Receipt{}, err
 		}
-		for _, fence := range pending {
-			if fence.Kind == Deletion && fence.ID != operationID(env) {
-				allowed = append(allowed, fence)
-			}
+		receipt, err := a.acceptRoutine(ctx, env, proven, accept)
+		if !errors.Is(err, errNoProof) {
+			return receipt, err
 		}
 	}
-	permit, err := a.reserve(ctx, Stamp{}, true, allowed, "accept:"+operationID(env), false)
-	if err != nil {
-		return inbox.Receipt{}, err
+	want := reserving{mutation: true, appending: true, operation: acceptOperation + operationID(env), source: env.Source}
+	var permit *Permit
+	if env.Kind != "ingest.conversation" {
+		f, reserved, err := a.begin(ctx, operationID(env), env.Source, securityKind(env), &acceptance{
+			keep:     func(ctx context.Context, s state) (string, []inbox.Change, error) { return a.changed(ctx, env, s) },
+			reserved: reservation{Mutation: true, Append: true, Operation: want.operation, Source: env.Source, Owner: incarnation(a.Backend)},
+		})
+		switch {
+		case errors.Is(err, inbox.ErrFenced):
+			want.appending = false
+		case err != nil:
+			return inbox.Receipt{}, err
+		default:
+			want.fences, permit = []Fence{f}, reserved
+		}
+	}
+	fences := want.fences
+	if permit == nil {
+		var err error
+		if permit, err = a.reserveAccepted(ctx, env, want); err != nil {
+			return inbox.Receipt{}, err
+		}
 	}
 	receipt, err := accept(permit.Context(ctx))
 	if err != nil {
@@ -76,12 +88,59 @@ func (a Authority) AdmissionGuard(ctx context.Context, env ingress.Envelope, acc
 	}
 	changes, err := a.acceptedChanges(ctx, fences, ingress.Owner(env.Source, env.Caller), receipt.ID)
 	if err != nil {
-		return inbox.Receipt{}, err
+		return inbox.Receipt{}, errors.Join(err, uncertain(ctx, permit))
 	}
 	if err := confirm(ctx, permit, "", changes...); err != nil {
-		return inbox.Receipt{}, err
+		return inbox.Receipt{}, errors.Join(err, uncertain(ctx, permit))
 	}
 	return receipt, nil
+}
+
+func (a Authority) routine(ctx context.Context, env ingress.Envelope) (proof, error) {
+	if env.Kind == "ingest.conversation" {
+		return proof{}, errNoProof
+	}
+	return a.unchanged(ctx, env)
+}
+
+func (a Authority) acceptRoutine(ctx context.Context, env ingress.Envelope, proven proof, accept func(context.Context) (inbox.Receipt, error)) (inbox.Receipt, error) {
+	permit, err := a.reserveAccepted(ctx, env, reserving{mutation: true, appending: true, operation: acceptOperation + operationID(env), source: env.Source, proof: proven})
+	if err != nil {
+		return inbox.Receipt{}, err
+	}
+	receipt, err := accept(ingress.WithCondition(permit.Context(ctx), proven.condition))
+	if errors.Is(err, inbox.ErrConflict) {
+		current, loadErr := a.Backend.LoadState(ctx, proven.condition.Namespace, proven.condition.Key)
+		if loadErr == nil && current.Version != proven.condition.Expected {
+			if err := confirm(ctx, permit, ""); err != nil {
+				return inbox.Receipt{}, err
+			}
+			return inbox.Receipt{}, errNoProof
+		}
+	}
+	if err != nil {
+		return inbox.Receipt{}, errors.Join(err, uncertain(ctx, permit))
+	}
+	if err := confirm(ctx, permit, ""); err != nil {
+		return inbox.Receipt{}, errors.Join(err, uncertain(ctx, permit))
+	}
+	return receipt, nil
+}
+
+func (a Authority) reserveAccepted(ctx context.Context, env ingress.Envelope, want reserving) (*Permit, error) {
+	want.fences = append([]Fence(nil), want.fences...)
+	if !want.appending && control.Admitted(ctx) {
+		pending, err := a.Pending(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, fence := range pending {
+			if fence.Kind == Deletion && fence.ID != operationID(env) {
+				want.fences = append(want.fences, fence)
+			}
+		}
+	}
+	return a.reserve(ctx, want)
 }
 
 func confirm(ctx context.Context, permit *Permit, acceptedOperation string, changes ...inbox.Change) error {
@@ -113,7 +172,7 @@ func (a Authority) ReplayGuard(ctx context.Context, record inbox.Record, apply f
 			own = append(own, f)
 		}
 	}
-	permit, err := a.reserve(ctx, Stamp{}, true, own, "replay:"+record.Receipt.ID, false)
+	permit, err := a.reserve(ctx, reserving{mutation: true, fences: own, operation: "replay:" + record.Receipt.ID})
 	if err != nil {
 		return err
 	}
@@ -137,7 +196,7 @@ func (a Authority) ReplayGuard(ctx context.Context, record inbox.Record, apply f
 	if err != nil {
 		return err
 	}
-	if err := confirm(ctx, permit, "accept:"+operationID(env), changes...); err != nil {
+	if err := confirm(ctx, permit, acceptOperation+operationID(env), changes...); err != nil {
 		return err
 	}
 	return a.Reconcile(ctx)
@@ -157,12 +216,7 @@ func (a Authority) ResyncAdmission(ctx context.Context, source, container string
 	if err := owe(ctx); err != nil {
 		return err
 	}
-	raw, err := json.Marshal(f)
-	if err != nil {
-		return fmt.Errorf("encoding resync admission: %w", err)
-	}
-	_, err = a.Backend.Accept(ctx, inbox.Batch{Changes: []inbox.Change{{Namespace: "authorization.resync", Key: id, Data: raw}}})
-	return err
+	return a.arm(ctx, f)
 }
 
 // CompleteResync records source completion against the exact durable settled obligation.

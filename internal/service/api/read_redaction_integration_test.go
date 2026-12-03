@@ -331,3 +331,84 @@ func TestDeletionInvalidationRejectsInFlightReadPreparation(t *testing.T) {
 		})
 	}
 }
+
+// TestWindowCompletesWhileAnObligationIsPending prepares nothing reusable under a
+// fence that only a later window can retire, so that window can begin.
+func TestWindowCompletesWhileAnObligationIsPending(t *testing.T) {
+	w, activity := projectionWorld(t)
+	value, _ := auditFixtures.Load(w.calls)
+	fixture := value.(auditFixture)
+	ctx, cancel := context.WithCancel(t.Context())
+	stopped := make(chan error, 1)
+	go func() { stopped <- w.calls.RunReadProjections(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-stopped; err != nil {
+			t.Error(err)
+		}
+	})
+	args := map[string]any{"text": "hot query"}
+	w.http(t, kyle, "resolve", args)
+	digest, err := fixture.repo.SecurityDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	safety := authorization.Authority{Backend: fixture.backend, Digest: digest}
+	arrival, err := safety.Begin(t.Context(), "arrival", w.src, authorization.Ingestion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fence, err := fixture.backend.AcquireFence(t.Context(), "pending-obligation")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var published uint64
+	complete := func(generation uint64) control.Completion {
+		t.Helper()
+		id := fmt.Sprintf("pending-%d", generation)
+		a := control.Assignment{ID: id, WindowID: id, Participant: "api-reads", Stage: control.Projection, Generation: generation, Fence: fence, ExpiresAt: time.Now().Add(time.Minute)}
+		prior, err := control.Read[control.Assignment](t.Context(), fixture.backend, control.Assignments, a.Participant)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := control.Put(t.Context(), fixture.backend, control.Assignments, a.Participant, prior.Version, fence, a); err != nil {
+			t.Fatal(err)
+		}
+		wait, stop := context.WithTimeout(t.Context(), 10*time.Second)
+		defer stop()
+		completion, err := control.Wait[control.Completion](wait, fixture.backend, control.Completions, id, 0)
+		if err != nil || !completion.Value.Complete {
+			t.Fatalf("preparation = %+v, %v", completion, err)
+		}
+		pub := control.PublishGeneration{WindowID: id, Generation: generation, Fence: fence, CompletedAt: time.Now().UTC()}
+		if published, err = control.Put(t.Context(), fixture.backend, control.Generations, control.Current, published, fence, pub); err != nil {
+			t.Fatal(err)
+		}
+		return completion.Value
+	}
+	if done := complete(1); done.Code != "withheld" {
+		t.Fatalf("preparation under a pending obligation = %+v", done)
+	}
+	if status := w.calls.ReadProjectionStatus(); status.PreparedEntries != 0 {
+		t.Fatalf("preparation under a pending obligation retained results: %+v", status)
+	}
+	if code, body := w.post(t, "/v1/resolve", kyle, string(mustJSON(t, args))); code != 503 {
+		t.Fatalf("read under a pending obligation = %d %s", code, body)
+	}
+	if err := safety.Complete(t.Context(), arrival, []inbox.Change{{Namespace: "verified", Key: arrival.ID, Data: []byte("done")}}); err != nil {
+		t.Fatal(err)
+	}
+	before := activity.Total()
+	w.http(t, kyle, "resolve", args)
+	if activity.Total() == before {
+		t.Fatal("the withheld generation served a result it did not prepare")
+	}
+	if done := complete(2); done.Code != "" {
+		t.Fatalf("preparation after the obligation = %+v", done)
+	}
+	before = activity.Total()
+	w.http(t, kyle, "resolve", args)
+	if activity.Total() != before {
+		t.Fatal("the prepared request was not warm")
+	}
+}

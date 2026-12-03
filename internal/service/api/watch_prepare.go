@@ -16,27 +16,38 @@ import (
 )
 
 func (c *Calls) prepareWatches(ctx context.Context, a control.Assignment) (control.StageResult, error) {
-	stamp, err := c.security.Snapshot(ctx)
+	return c.prepareProjection(ctx,
+		func(ctx context.Context) error { return c.refreshWatches(ctx, a) },
+		func(ctx context.Context) error { return c.withholdWatches(ctx, a) })
+}
+
+func (c *Calls) withholdWatches(ctx context.Context, a control.Assignment) error {
+	stamp, err := c.security.Wait(ctx, authorization.Stamp{})
 	if err != nil {
-		return control.StageResult{}, err
+		return err
 	}
-	permit, err := c.security.MutateAt(ctx, stamp)
+	boundaries, err := c.nextWatchBoundaries(db.WithWake(ctx, db.Projection), a, stamp)
 	if err != nil {
-		return control.StageResult{}, err
+		return err
 	}
-	defer func() { _ = releaseReadPermit(ctx, permit) }()
+	c.watches.mu.Lock()
+	c.watches.prepared = nil
+	c.watches.mu.Unlock()
+	return c.saveWatchBoundary(ctx, a, boundaries)
+}
+
+func (c *Calls) nextWatchBoundaries(ctx context.Context, a control.Assignment, stamp authorization.Stamp) (watchBoundaries, error) {
 	completed, err := c.watchGeneration(ctx, stamp)
 	if err != nil && !errors.Is(err, errAuthority) {
-		return control.StageResult{}, err
+		return watchBoundaries{}, err
 	}
-	ctx = db.WithWake(ctx, db.Projection)
 	head, err := c.events.Now(ctx)
 	if err != nil {
-		return control.StageResult{}, err
+		return watchBoundaries{}, err
 	}
 	distilled, err := l0.NewCursors(c.db).Load(ctx, distiller.Consumer)
 	if err != nil {
-		return control.StageResult{}, err
+		return watchBoundaries{}, err
 	}
 	upper := head.From
 	if upper.Compare(distilled) > 0 {
@@ -44,15 +55,34 @@ func (c *Calls) prepareWatches(ctx context.Context, a control.Assignment) (contr
 	}
 	previous, err := l0.ParseCursor(completed.Head)
 	if err != nil {
-		return control.StageResult{}, err
+		return watchBoundaries{}, err
 	}
 	if upper.Compare(previous) < 0 {
-		return control.StageResult{}, fmt.Errorf("preparing watch boundary: distillation cursor precedes completed history")
+		return watchBoundaries{}, fmt.Errorf("preparing watch boundary: distillation cursor precedes completed history")
 	}
 	if err := c.checkWatchCompletion(ctx, previous, upper); err != nil {
-		return control.StageResult{}, err
+		return watchBoundaries{}, err
 	}
 	boundary := watchBoundary{Publication: control.PublishGeneration{WindowID: a.WindowID, Generation: a.Generation, Fence: a.Fence}, Head: upper.String()}
+	return watchBoundaries{Completed: completed, Prepared: boundary}, nil
+}
+
+func (c *Calls) refreshWatches(ctx context.Context, a control.Assignment) error {
+	stamp, err := c.security.Snapshot(ctx)
+	if err != nil {
+		return err
+	}
+	permit, err := c.security.MutateAt(ctx, stamp)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = releaseReadPermit(ctx, permit) }()
+	ctx = db.WithWake(ctx, db.Projection)
+	boundaries, err := c.nextWatchBoundaries(ctx, a, stamp)
+	if err != nil {
+		return err
+	}
+	boundary := boundaries.Prepared
 	w := c.watches
 	w.mu.Lock()
 	w.prepared = nil
@@ -64,7 +94,7 @@ func (c *Calls) prepareWatches(ctx context.Context, a control.Assignment) (contr
 	bank := newWatchBank()
 	for _, old := range requests {
 		if err := control.Check(ctx); err != nil {
-			return control.StageResult{}, err
+			return err
 		}
 		entry, err := c.catchUpWatch(ctx, old.request, old.key, l0.Mark{From: old.floor}, boundary, stamp, watchHistory)
 		if err != nil {
@@ -72,33 +102,33 @@ func (c *Calls) prepareWatches(ctx context.Context, a control.Assignment) (contr
 			if errors.As(err, &refusal) && refusal.Status >= 400 && refusal.Status < 500 {
 				continue
 			}
-			return control.StageResult{}, fmt.Errorf("preparing watch history: %w", err)
+			return fmt.Errorf("preparing watch history: %w", err)
 		}
 		entry.expiresAt = old.expiresAt
 		bank.put(entry)
 	}
 	if err := control.Check(ctx); err != nil {
-		return control.StageResult{}, err
+		return err
 	}
 	current, err := c.security.Snapshot(ctx)
 	if err != nil || current != stamp {
-		return control.StageResult{}, errAuthority
+		return errAuthority
 	}
-	if err := c.saveWatchBoundary(ctx, a, watchBoundaries{Completed: completed, Prepared: boundary}); err != nil {
-		return control.StageResult{}, err
+	if err := c.saveWatchBoundary(ctx, a, boundaries); err != nil {
+		return err
 	}
 	w.mu.Lock()
 	if stamp.RedactionEpoch < w.redactionEpoch {
 		w.mu.Unlock()
-		return control.StageResult{}, errAuthority
+		return errAuthority
 	}
 	w.prepared, w.preparation, w.stamp = bank, a, stamp
 	w.mu.Unlock()
 	if err := releaseReadPermit(ctx, permit); err != nil {
 		w.clear()
-		return control.StageResult{}, err
+		return err
 	}
-	return control.StageResult{Complete: true}, nil
+	return nil
 }
 
 func (c *Calls) saveWatchBoundary(ctx context.Context, a control.Assignment, value watchBoundaries) error {

@@ -10,24 +10,34 @@ import (
 
 func validate(tx *bolt.Tx) error {
 	invalid := func() error { return fmt.Errorf("inconsistent durable inbox: %w", ErrStorage) }
-	for _, key := range []string{"sequence", "pending", "fence", "handoff"} {
+	for _, key := range []string{"sequence", "pending", "fence", "handoff", commitEpoch, activeCommits} {
 		v := tx.Bucket([]byte("meta")).Get([]byte(key))
 		if v != nil && len(v) != 8 {
 			return invalid()
 		}
 	}
-	ledger, err := loadCommits(tx)
-	if err != nil {
-		return err
-	}
 	if number(tx, "handoff") > 1 {
 		return invalid()
 	}
-	for id, entry := range ledger.Entries {
+	var active uint64
+	if err := tx.Bucket([]byte(commitBucket)).ForEach(func(k, v []byte) error {
+		var entry commitEntry
+		if err := decode(v, &entry); err != nil {
+			return err
+		}
 		p := entry.Permit
-		if id != p.ID || !validKey(id) || p.Deployment != string(tx.Bucket([]byte("meta")).Get([]byte("deployment"))) || p.Fence != number(tx, "fence") || p.Epoch != ledger.Epoch || !validKey(p.Participant) || !validKey(p.AssignmentID) || p.AssignmentVersion == 0 {
+		if string(k) != p.ID || !validKey(p.ID) || p.Deployment != string(tx.Bucket([]byte("meta")).Get([]byte("deployment"))) || p.Fence != number(tx, "fence") || p.Epoch != number(tx, commitEpoch) || !validKey(p.Participant) || !validKey(p.AssignmentID) || p.AssignmentVersion == 0 {
 			return invalid()
 		}
+		if !entry.Finished {
+			active++
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if active != number(tx, activeCommits) {
+		return invalid()
 	}
 	sequence := number(tx, "sequence")
 	var pending uint64

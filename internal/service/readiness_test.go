@@ -34,6 +34,9 @@ func TestLocalProbeStates(t *testing.T) {
 			local.ReadProjectionResult(nil)
 		}, 503, "failed"},
 		{"recovered stage and read projections", func() { local.StageResult(nil) }, 200, "ok"},
+		{"watch projections unavailable", func() { local.WatchProjectionResult(errors.New("internal watch state")) }, 503, "failed"},
+		{"read projection success preserves watch projection failure", func() { local.ReadProjectionResult(nil) }, 503, "failed"},
+		{"watch projection recovery", func() { local.WatchProjectionResult(nil) }, 200, "ok"},
 		{"missing model", local.ModelUnavailable, 503, "failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

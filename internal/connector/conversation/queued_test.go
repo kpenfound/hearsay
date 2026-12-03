@@ -171,6 +171,9 @@ func TestConversationRefusesBeforeAcceptance(t *testing.T) {
 func TestConversationStorageRefusalIsNotAcknowledged(t *testing.T) {
 	store := newInbox(t)
 	url, rec := queuedService(t, store)
+	if code, raw, _ := queuedHTTP(t, http.MethodGet, url+"/receipts/unknown", env["KERN_TOKEN"], "", ""); code != http.StatusNotFound {
+		t.Fatalf("receipt lookup before the storage failure = %d %s", code, raw)
+	}
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}

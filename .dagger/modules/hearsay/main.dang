@@ -345,6 +345,47 @@ type Hearsay {
   }
 
   """
+  Measures database access and read latency of two shipped binaries over the
+  same inputs: one built from an earlier source tree without the private service
+  boundary, and one built from the working tree. Each runs as four processes
+  behind per-process Postgres proxies, with fake source and model adapters and a
+  Postgres of its own. The working tree runs on its production window schedule,
+  so a run takes up to half an hour. The result holds both reports.
+
+      dagger api call hearsay compare --baseline https://github.com/kpenfound/hearsay#<commit>
+  """
+  compare(
+    ws: Workspace!,
+    """Source tree of the earlier binary."""
+    baseline: Directory!,
+    """How long each idle and continuous phase is measured, as a Go duration."""
+    phase: String! = "1m",
+  ): Directory! {
+    let before = goBase(ws)
+      .withMountedDirectory("/src", baseline)
+      .withEnvVariable("CGO_ENABLED", "0")
+      .withDirectory("/out", directory)
+      .withExec(["go", "build", "-trimpath", "-o", "/out/hearsay", "./cmd/hearsay"])
+      .file("/out/hearsay")
+    directory
+      .withFile("before.json", compareRun(ws, before, phase, "1"))
+      .withFile("after.json", compareRun(ws, build(ws), phase, ""))
+  }
+
+  let compareRun(ws: Workspace!, binary: File!, phase: String!, uncoordinated: String!): File! {
+    goBase(ws)
+      .withServiceBinding("postgres", postgres)
+      .withEnvVariable("HEARSAY_DATABASE_URL", databaseUrl)
+      .withFile("/usr/local/bin/hearsay-measured", binary, permissions: 493)
+      .withEnvVariable("HEARSAY_E2E_BINARY", "/usr/local/bin/hearsay-measured")
+      .withEnvVariable("HEARSAY_E2E_UNCOORDINATED", uncoordinated)
+      .withEnvVariable("HEARSAY_E2E_QUIET", phase)
+      .withEnvVariable("HEARSAY_E2E_REPORT", "/report.json")
+      .withExec(["go", "test", "-tags=integration", "-timeout", "60m", "-count=1", "-v", "-run", "^TestCompareDatabaseAccess$", "./cmd/hearsay"])
+      .file("/report.json")
+  }
+
+  """
   The production compose deployment in deploy/compose, as docs/deploy.md
   describes it.
   """
@@ -655,6 +696,30 @@ type Hearsay {
         ] | .[]
         JQ
 
+        render -f ci/single-file.yaml --set-file config.hearsayYaml=/tmp/changed.yaml --set reconfigure.previousConfig.configMap.name=hearsay-config-previous --is-upgrade | tojson > /tmp/reconfigure.json
+        jq -r --rawfile next /tmp/changed.yaml -f /dev/stdin /tmp/reconfigure.json >> /tmp/failures <<'JQ'
+        def envmap: map({key: .name, value: (if .valueFrom then .valueFrom.secretKeyRef else .value end)}) | from_entries;
+        . as $all
+        | (map(select(.kind == "Job" and .metadata.name == "r-hearsay-reconfigure")) | .[0]) as $j
+        | (map(select(.kind == "ConfigMap" and .metadata.name == "r-hearsay-config-next")) | .[0]) as $c
+        | (map(select(.kind == "Job" and .metadata.name == "r-hearsay-migrate")) | .[0]) as $m
+        | (map(select(.kind == "Deployment" and .metadata.name == "r-hearsay-connectors")) | .[0].spec.template.spec.containers[0]) as $owner
+        | [
+          (if $j.metadata.annotations["helm.sh/hook"] != "pre-upgrade" or ([$c, $j | .metadata.annotations["helm.sh/hook-weight"] | tonumber] != [5, 10]) or ($m.metadata.annotations["helm.sh/hook-weight"] | tonumber) >= 5
+            then "reconfigure: not a pre-upgrade hook after the migration and its configuration" else empty end),
+          (if $c.data != {"hearsay.yaml": $next} then "reconfigure: the next configuration is not the one being deployed" else empty end),
+          ($j.spec.template.spec as $s | $s.containers[0] as $p | ($p.env | envmap) as $env | ($owner.env | envmap) as $owned
+            | (if $p.args != ["reconfigure", "--services-stopped", "--previous-config", "/etc/hearsay-previous", "--source", "agent-sessions"] then "reconfigure: args are " + ($p.args | join(" ")) else empty end),
+              (if [$p.volumeMounts[] | .name + ":" + .mountPath] != ["config:/etc/hearsay", "previous-config:/etc/hearsay-previous", "inbox:/var/lib/hearsay", "tmp:/tmp"] then "reconfigure: mounts are wrong" else empty end),
+              (if [$s.volumes[] | .configMap.name // .persistentVolumeClaim.claimName // "tmp"] != ["r-hearsay-config-next", "hearsay-config-previous", "r-hearsay-inbox", "tmp"] then "reconfigure: volumes are wrong" else empty end),
+              (if ($env | to_entries | all(. as $e | $owned[$e.key] == $e.value)) != true or $env.HEARSAY_CONTROL_MODE != "owner" then "reconfigure: does not own storage as the connectors do" else empty end),
+              (if $p.securityContext.readOnlyRootFilesystem != true or $s.securityContext.runAsUser != 65534 or $s.restartPolicy != "Never" then "reconfigure: pod is not locked down" else empty end))
+        ] | .[]
+        JQ
+        render -f ci/single-file.yaml --set config.volume.configMap.name=team-config --set reconfigure.previousConfig.configMap.name=old --is-upgrade | tojson > /tmp/reconfigure-volume.json
+        [ "$(jq -r '[.[] | select(.kind == "ConfigMap")] | length' /tmp/reconfigure-volume.json) $(jq -r '.[] | select(.metadata.name == "r-hearsay-reconfigure") | .spec.template.spec.volumes[0].configMap.name' /tmp/reconfigure-volume.json)" = "0 team-config" ] ||
+          fail "reconfigure: an external configuration volume is not used as it is"
+
         refuse() {
           want=$1; shift
           if out=$(render "$@" 2>&1); then fail "rendered with $*; want it refused: $want"
@@ -687,6 +752,7 @@ type Hearsay {
         refuse "extra source mounts must be read-only" -f ci/single-file.yaml --set config.hearsayYaml=x --set 'connectors.extraVolumeMounts[0].name=vault' --set 'connectors.extraVolumeMounts[0].mountPath=/vault'
         refuse "inbox permissions require" -f ci/single-file.yaml --set config.hearsayYaml=x --set podSecurityContext.fsGroup=1000
         refuse "configuration must not mount the inbox claim" -f ci/single-file.yaml --set config.volume.persistentVolumeClaim.claimName=r-hearsay-inbox
+        refuse "previous configuration must not mount the inbox claim" -f ci/single-file.yaml --set config.hearsayYaml=x --set reconfigure.previousConfig.persistentVolumeClaim.claimName=r-hearsay-inbox
         refuse "extra source volumes must not reference the inbox" -f ci/single-file.yaml --set config.hearsayYaml=x --set 'connectors.extraVolumes[0].name=other' --set 'connectors.extraVolumes[0].persistentVolumeClaim.claimName=r-hearsay-inbox'
         render -f ci/directory.yaml --set inbox.existingClaim=retained-team --set inbox.accessMode=ReadWriteOnce | tojson > /tmp/existing.json
         [ "$(jq '[.[] | select(.kind == "PersistentVolumeClaim")] | length' /tmp/existing.json)" = 0 ] || fail "existing claim: creates another claim"
@@ -835,6 +901,31 @@ type Hearsay {
         grep -q 'one writer required' /tmp/second-owner.txt || { cat /tmp/second-owner.txt; exit 1; }
         docker compose exec -T api hearsay window-status > /tmp/window-after.json
         echo "retained-volume crash/replacement and exclusive owner: ok"
+
+        edit() { docker run --rm --user 0:0 --entrypoint /bin/sh -v /deploy:/deploy -w /deploy hearsay:compose-smoke -ec "$1"; }
+        edit 'cp -R config config.previous && sed -i "s/name: Example team/name: Renamed team/" config/hearsay.yaml && ! cmp -s config/hearsay.yaml config.previous/hearsay.yaml'
+        docker compose stop -t 60 api distiller assert-worker
+        docker compose stop -t 60 connectors
+        for s in api distiller assert-worker connectors; do
+          code=$(docker compose ps -a $s --format '{{.ExitCode}}')
+          [ "$code" = 0 ] || { echo "FAIL: $s stopped with $code"; docker compose logs --no-color --tail 15 $s; exit 1; }
+        done
+        if docker compose run --rm --no-deps connectors > /tmp/mismatch.txt 2>&1; then
+          echo "FAIL: the owner opened storage bound to another configuration"; exit 1
+        fi
+        grep -q 'configuration mismatch' /tmp/mismatch.txt || { cat /tmp/mismatch.txt; exit 1; }
+        reconfigure() {
+          docker compose run --rm --no-deps -v ./config.previous:/etc/hearsay-previous:ro connectors reconfigure --previous-config /etc/hearsay-previous --services-stopped --log-level error
+        }
+        reconfigure > /tmp/moved.json
+        jq -e '.applied == true' /tmp/moved.json > /dev/null || { cat /tmp/moved.json; exit 1; }
+        reconfigure | jq -e '.applied == false' > /dev/null
+        if ! docker compose up -d --wait --wait-timeout 180; then
+          docker compose logs --no-color; exit 1
+        fi
+        docker compose exec -T connectors wget -q -O - --header "Authorization: Bearer $assistant" "http://127.0.0.1:8081/hooks/agent-sessions/receipts/$receipt" > /tmp/moved-receipt.json
+        jq -e --arg id "$receipt" --argjson seq "$sequence" '.receipt.id == $id and .receipt.sequence == $seq' /tmp/moved-receipt.json > /dev/null
+        echo "offline configuration change: ok"
 
         if [ "$fail" -ne 0 ]; then docker compose logs --no-color; exit 1; fi
         echo "compose smoke: ok"

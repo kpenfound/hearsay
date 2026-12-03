@@ -20,6 +20,8 @@ and the assertion worker decide from Jev's typed judgments, and require it.
   source connector emits, and the interface it implements.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — how to build, test and run it.
 - [docs/deploy.md](docs/deploy.md) — how to deploy it with Docker Compose or Helm.
+- [docs/quiet-postgres.md](docs/quiet-postgres.md) — how to measure when it uses
+  Postgres, and whether a Neon compute suspends in between.
 
 ## Architecture
 

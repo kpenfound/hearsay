@@ -163,6 +163,55 @@ func TestServicesProbeLocalStatusWithoutDatabaseOperations(t *testing.T) {
 	}
 }
 
+func TestServicesJoinCancellationWithAnOpeningConnection(t *testing.T) {
+	for _, name := range []string{"connectors", "api", "distiller", "assert-worker"} {
+		t.Run(name, func(t *testing.T) {
+			pool := dbtest.Pool(t)
+			store, err := inbox.Open(t.Context(), inbox.Options{Directory: t.TempDir(), Deployment: "test", ConfigDigest: "test", MaxBytes: 1 << 20, MaxPending: 100, MaxPayload: 4096, OutcomeRetention: time.Hour})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = store.Close() }()
+			listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = listener.Close() }()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			stopped := make(chan error, 1)
+			go func() { stopped <- runProbeService(ctx, name, pool, store, service.NewReadiness(), listener) }()
+			conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = conn.Close() }()
+			client := &http.Client{Timeout: time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+			poll.Within(t, "the service to answer behind the opening connection", 5*time.Second, func() bool {
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+listener.Addr().String()+"/healthz", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp, err := client.Do(req)
+				if err != nil {
+					return false
+				}
+				_ = resp.Body.Close()
+				return resp.StatusCode == http.StatusOK
+			})
+			cancel()
+			select {
+			case err := <-stopped:
+				if err != nil {
+					t.Fatalf("cancellation with an opening connection = %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("service did not join on cancellation")
+			}
+		})
+	}
+}
+
 func runProbeService(ctx context.Context, name string, pool *pgxpool.Pool, backend inbox.Backend, local *service.Readiness, listener net.Listener) error {
 	cfg := &config.Config{}
 	switch name {

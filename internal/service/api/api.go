@@ -76,6 +76,7 @@ import (
 	"github.com/kpenfound/hearsay/internal/config"
 	"github.com/kpenfound/hearsay/internal/connector/discord"
 	"github.com/kpenfound/hearsay/internal/db"
+	"github.com/kpenfound/hearsay/internal/httpserver"
 	"github.com/kpenfound/hearsay/internal/inbox"
 	"github.com/kpenfound/hearsay/internal/l1"
 	"github.com/kpenfound/hearsay/internal/llm"
@@ -93,8 +94,6 @@ const DefaultListen = ":8080"
 // MaxRequest is the largest request body the API reads. A call's arguments are
 // a scope, an id or a query: kilobytes, not megabytes.
 const MaxRequest = 1 << 20
-
-const shutdownGrace = 5 * time.Second
 
 // Deps are the dependencies the process builds and hands to Run.
 type Deps struct {
@@ -190,9 +189,7 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 		mux.Handle("POST "+DiscordPath("{source}"), interactions)
 		handler = mux
 	}
-	opening := &openingConnections{pending: map[net.Conn]struct{}{}}
 	server := &http.Server{
-		ConnState:         opening.observe,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 
@@ -204,6 +201,12 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 		"embedding", embedder != nil)
 
 	var wg sync.WaitGroup
+	releases, stopReleases := context.WithCancel(context.WithoutCancel(ctx))
+	released := make(chan struct{})
+	go func() {
+		defer close(released)
+		calls.security.Releases.Run(releases, *calls.security)
+	}()
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -228,29 +231,14 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 			interactions.Register(ctx)
 		}()
 	}
-	done := make(chan error, 1)
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		err := server.Serve(listener)
-		if errors.Is(err, http.ErrServerClosed) {
-			err = nil
-		}
-		done <- err
-	}()
-	select {
-	case err = <-done:
-	case <-ctx.Done():
-		grace, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownGrace)
-		err = opening.shutdown(grace, server)
-		cancel()
-		err = errors.Join(err, <-done)
-	}
+	err = httpserver.Serve(ctx, server, listener)
 	if interactions != nil {
 		interactions.Stop()
 	}
 	stopReads()
 	wg.Wait()
+	stopReleases()
+	<-released
 	log.InfoContext(ctx, "api stopped")
 	return err
 }

@@ -3,8 +3,6 @@ package inbox
 import (
 	"context"
 	"encoding/binary"
-
-	bolt "go.etcd.io/bbolt"
 )
 
 // Compact drops resolved payload bytes through cutoff while retaining receipt isolation,
@@ -20,7 +18,7 @@ func (s *Store) Compact(ctx context.Context, proof Batch, cutoff uint64) (int, e
 		}
 	}
 	n := 0
-	err := s.write(ctx, proof.Fence, func(tx *bolt.Tx) error {
+	err := s.write(ctx, proof.Fence, func(tx *transaction) error {
 		if _, err := s.accept(tx, proof); err != nil {
 			return err
 		}
@@ -35,7 +33,7 @@ func (s *Store) Compact(ctx context.Context, proof Batch, cutoff uint64) (int, e
 				continue
 			}
 			r.Payload, r.Redacted = nil, true
-			if err := putJSON(b, k, r); err != nil {
+			if err := tx.putRecord(r); err != nil {
 				return err
 			}
 			n++

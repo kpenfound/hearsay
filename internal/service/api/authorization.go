@@ -19,6 +19,8 @@ func (c *Calls) WithAuthorization(ctx context.Context, backend inbox.Backend) er
 		return err
 	}
 	authorityValue := authorization.Authority{Backend: backend, Digest: digest}.WithSources(c.repo.Sources)
+	authorityValue.Releases = authorization.NewReleases()
+	authorityValue.Writes = authorization.NewWrites()
 	authority := &authorityValue
 	c.security = authority
 	if err := authority.Initialize(ctx); err != nil {

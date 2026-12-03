@@ -23,6 +23,7 @@ import (
 const requests = "deletion.requests"
 const appliedRequests = "deletion.applied"
 const boundaries = "deletion.boundaries"
+const admissions = "deletion.admitted"
 
 // ApplyFenced persists a recoverable request before admitting its authoritative mutation.
 // Only trusted, validated selectors may be supplied; Guard remains an additional transaction check.
@@ -49,6 +50,9 @@ func ApplyFenced(ctx context.Context, pool *pgxpool.Pool, repo config.Repo, safe
 		return Applied{}, err
 	}
 	if _, err := safety.Begin(ctx, req.ID, "*", authorization.Deletion); err != nil {
+		return Applied{}, err
+	}
+	if err := admit(ctx, safety, req.ID); err != nil {
 		return Applied{}, err
 	}
 	result, err := ApplyRequest(ctx, pool, repo, req)
@@ -100,7 +104,24 @@ type Boundary struct {
 	Cutoff uint64                `json:"cutoff"`
 }
 
+func admit(ctx context.Context, safety authorization.Authority, id string) error {
+	prior, err := safety.Backend.LoadState(ctx, admissions, id)
+	if err != nil || prior.Version != 0 {
+		return err
+	}
+	stats, err := safety.Backend.Stats(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = control.Put(ctx, safety.Backend, admissions, id, 0, 0, stats.Sequence)
+	if errors.Is(err, inbox.ErrConflict) {
+		return nil
+	}
+	return err
+}
+
 // Capture selects exact applied operator and resolved source deletions before derived work.
+// A deletion waits for the source-specific payloads accepted before it took effect.
 // Empty capture performs no authoritative database operation.
 func Capture(ctx context.Context, safety authorization.Authority, id string, ownership uint64) error {
 	prior, err := control.Read[Boundary](ctx, safety.Backend, boundaries, id)
@@ -120,6 +141,10 @@ func Capture(ctx context.Context, safety authorization.Authority, id string, own
 		return err
 	}
 	boundary := Boundary{Cutoff: stats.Sequence}
+	oldest, err := oldestSourcePayload(ctx, safety.Backend, boundary.Cutoff)
+	if err != nil {
+		return err
+	}
 	for _, f := range pending {
 		if f.Kind != authorization.Deletion {
 			continue
@@ -128,24 +153,30 @@ func Capture(ctx context.Context, safety authorization.Authority, id string, own
 		if err != nil {
 			return err
 		}
+		var through uint64
 		if applied.Version == 0 {
-			if _, err := safety.DeletionReceipt(ctx, f); err != nil {
-				if errors.Is(err, inbox.ErrNotFound) || errors.Is(err, authorization.ErrUnsafe) {
-					continue
-				}
+			receipt, err := safety.DeletionReceipt(ctx, f)
+			if errors.Is(err, inbox.ErrNotFound) || errors.Is(err, authorization.ErrUnsafe) {
+				continue
+			}
+			if err != nil {
 				return err
 			}
+			through = receipt.Sequence
+		} else {
+			admitted, err := control.Read[uint64](ctx, safety.Backend, admissions, f.ID)
+			if err != nil {
+				return err
+			}
+			through = boundary.Cutoff
+			if admitted.Version != 0 {
+				through = admitted.Value
+			}
+		}
+		if oldest != 0 && oldest <= through {
+			continue
 		}
 		boundary.Fences = append(boundary.Fences, f)
-	}
-	if len(boundary.Fences) != 0 {
-		waiting, err := pendingSourcePayloads(ctx, safety.Backend, boundary.Cutoff)
-		if err != nil {
-			return err
-		}
-		if waiting {
-			boundary.Fences = nil
-		}
 	}
 	slices.SortFunc(boundary.Fences, func(a, b authorization.Fence) int { return strings.Compare(a.ID, b.ID) })
 	change, err := control.Change(boundaries, id, 0, boundary)
@@ -156,8 +187,8 @@ func Capture(ctx context.Context, safety authorization.Authority, id string, own
 	return err
 }
 
-// Complete verifies authoritative deletion and derived reconciliation, removes local resolved
-// payloads, and retires only the captured still-current fences under unchanged admission.
+// Complete verifies authoritative deletion and derived reconciliation, removes local
+// residue through the last accepted record and resolved payloads, and retires only the captured still-current fences under unchanged admission.
 func Complete(ctx context.Context, pool *pgxpool.Pool, safety authorization.Authority, id string, proof []inbox.Change, ownership uint64) error {
 	captured, err := control.Read[Boundary](ctx, safety.Backend, boundaries, id)
 	if err != nil {
@@ -184,6 +215,11 @@ func Complete(ctx context.Context, pool *pgxpool.Pool, safety authorization.Auth
 	if err != nil {
 		return err
 	}
+	stats, err := safety.Backend.Stats(ctx)
+	if err != nil {
+		return err
+	}
+	captured.Value.Cutoff = max(captured.Value.Cutoff, stats.Sequence)
 	tx, err := db.Begin(ctx, pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return err

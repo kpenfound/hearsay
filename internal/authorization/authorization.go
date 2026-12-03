@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/kpenfound/hearsay/internal/inbox"
 )
@@ -37,6 +38,10 @@ type Fence struct {
 	Scope string `json:"scope"`
 	Kind  Kind   `json:"kind"`
 	Epoch uint64 `json:"epoch"`
+	// Through is the last sequence accepted before the fence. Admitted source work
+	// replays ahead of its sequence, so the source's earlier records must resolve
+	// before the fenced change is the last one applied.
+	Through uint64 `json:"through,omitempty"`
 }
 
 // Stamp binds a result to trusted configuration and security state, never content freshness.
@@ -52,6 +57,10 @@ type reservation struct {
 	Mutation  bool   `json:"mutation"`
 	Operation string `json:"operation,omitempty"`
 	Finished  bool   `json:"finished,omitempty"`
+	Source    string `json:"source,omitempty"`
+	Owner     string `json:"owner,omitempty"`
+	Append    bool   `json:"append,omitempty"`
+	Epoch     uint64 `json:"epoch,omitempty"`
 }
 
 type state struct {
@@ -59,6 +68,7 @@ type state struct {
 	Pending map[string]Fence            `json:"pending"`
 	Active  map[string]reservation      `json:"active"`
 	Sources map[string]SourceCompletion `json:"sources,omitempty"`
+	Access  map[string]accessTrust      `json:"access,omitempty"`
 }
 
 // Authority uses only the sole durable owner or its authenticated private client.
@@ -66,6 +76,14 @@ type Authority struct {
 	Backend   inbox.Backend
 	Digest    string
 	SourceIDs []string
+	// Releases retains completions a client could not report. Nil keeps none.
+	Releases *Releases
+	// Claims tells the access accepted requests will give. Nil fences every
+	// acceptance whose source visibility the configuration does not fix.
+	Claims AccessClaims
+	// Writes combines this process's concurrent reservation and audit writes. Nil
+	// commits each one separately.
+	Writes *Writes
 }
 
 // Initialize fences retained pending security work before establishing serving trust.
@@ -106,18 +124,29 @@ func (a Authority) load(ctx context.Context) (state, uint64, error) {
 	if a.Backend == nil || a.Digest == "" {
 		return state{}, 0, ErrUnsafe
 	}
-	raw, err := a.Backend.LoadState(ctx, namespace, key)
+	s, version, err := read(ctx, a.Backend)
 	if err != nil {
-		return state{}, 0, fmt.Errorf("loading authorization: %w", err)
+		return s, 0, err
 	}
-	var s state
-	if raw.Version == 0 {
+	if version == 0 || s.Digest != a.Digest {
 		return s, 0, ErrUnsafe
+	}
+	return s, version, nil
+}
+
+func read(ctx context.Context, backend inbox.Backend) (state, uint64, error) {
+	var s state
+	raw, err := backend.LoadState(ctx, namespace, key)
+	if err != nil {
+		return s, 0, fmt.Errorf("loading authorization: %w", err)
+	}
+	if raw.Version == 0 {
+		return s, 0, nil
 	}
 	if err := json.Unmarshal(raw.Data, &s); err != nil {
 		return s, 0, fmt.Errorf("decoding authorization: %w", err)
 	}
-	if s.Epoch == 0 || s.TrustID == "" || s.Digest != a.Digest || s.Pending == nil || s.Active == nil {
+	if s.Epoch == 0 || s.TrustID == "" || s.Digest == "" || s.Pending == nil || s.Active == nil {
 		return s, 0, ErrUnsafe
 	}
 	return s, raw.Version, nil
@@ -171,67 +200,135 @@ func (a Authority) Wait(ctx context.Context, after Stamp) (Stamp, error) {
 // Begin closes admission before waiting for existing publications and mutations.
 // An interrupted wait leaves the fence durable. Retry with the same ID.
 func (a Authority) Begin(ctx context.Context, id, scope string, kind Kind) (Fence, error) {
+	fence, _, err := a.begin(ctx, id, scope, kind, nil)
+	return fence, err
+}
+
+type acceptance struct {
+	keep     func(context.Context, state) (string, []inbox.Change, error)
+	reserved reservation
+}
+
+func (a Authority) begin(ctx context.Context, id, scope string, kind Kind, with *acceptance) (Fence, *Permit, error) {
 	if id == "" || scope == "" || (kind != Ingestion && kind != Resync && kind != Deletion && kind != Policy && kind != Processing) {
-		return Fence{}, inbox.ErrInvalid
+		return Fence{}, nil, inbox.ErrInvalid
 	}
 	var fence Fence
+	var permit *Permit
 	for {
+		permit = nil
 		s, version, err := a.load(ctx)
 		if err != nil {
-			return Fence{}, err
+			return Fence{}, nil, err
 		}
 		if kind == Deletion {
 			for _, pending := range s.Pending {
 				if pending.Kind == Policy {
-					return Fence{}, ErrUnsafe
+					return Fence{}, nil, ErrUnsafe
 				}
 			}
 		}
 		if existing, ok := s.Pending[id]; ok {
 			if existing.Scope != scope || existing.Kind != kind {
-				return Fence{}, inbox.ErrConflict
+				return Fence{}, nil, inbox.ErrConflict
 			}
 			fence = existing
 			break
 		}
 		prior, err := a.Backend.LoadState(ctx, "authorization.completed", id)
 		if err != nil {
-			return Fence{}, fmt.Errorf("checking security operation: %w", err)
+			return Fence{}, nil, fmt.Errorf("checking security operation: %w", err)
 		}
 		if prior.Version != 0 {
-			return Fence{}, inbox.ErrFenced
+			return Fence{}, nil, inbox.ErrFenced
 		}
 		if s.Epoch == ^uint64(0) {
-			return Fence{}, ErrUnsafe
+			return Fence{}, nil, ErrUnsafe
 		}
 		s.Epoch++
+		if with != nil {
+			for _, f := range s.Pending {
+				if f.Kind == Policy {
+					return Fence{}, nil, ErrUnsafe
+				}
+			}
+			held, err := NewID()
+			if err != nil {
+				return Fence{}, nil, err
+			}
+			permit = &Permit{authority: a, id: held}
+			with.reserved.Epoch = s.Epoch
+			s.Active[held] = with.reserved
+		}
 		if kind == Deletion || kind == Policy {
 			s.RedactionEpoch = s.Epoch
 		}
 		fence = Fence{ID: id, Scope: scope, Kind: kind, Epoch: s.Epoch}
+		if kind == Ingestion || kind == Resync {
+			stats, err := a.Backend.Stats(ctx)
+			if err != nil {
+				return Fence{}, nil, fmt.Errorf("reading accepted sequence: %w", err)
+			}
+			fence.Through = stats.Sequence
+		}
 		s.Pending[id] = fence
-		err = a.save(ctx, version, s, nil)
+		var kept string
+		var changes []inbox.Change
+		if with != nil {
+			kept, changes, err = with.keep(ctx, s)
+			if err != nil && !errors.Is(err, errNoProof) {
+				return Fence{}, nil, err
+			}
+		}
+		dropped, err := a.invalidateAccess(ctx, &s, scope, kind, kept)
+		if err != nil {
+			return Fence{}, nil, err
+		}
+		err = a.save(ctx, version, s, append(changes, dropped...))
 		if errors.Is(err, inbox.ErrConflict) {
 			continue
 		}
 		if err != nil {
-			return Fence{}, err
+			if permit != nil {
+				a.Releases.owe(permit.id)
+			}
+			return Fence{}, nil, err
 		}
 		break
 	}
-	if err := a.quiesce(ctx, kind == Deletion || kind == Policy, "accept:"+id); err != nil {
-		return fence, err
+	if err := a.quiesce(ctx, draining(fence)); err != nil {
+		if permit != nil {
+			err = errors.Join(err, confirm(ctx, permit, ""))
+		}
+		return fence, nil, err
 	}
-	return fence, nil
+	return fence, permit, nil
 }
 
 type heldKey struct{}
 
 // Quiesce waits for every previously admitted transmission or mutation.
 // Reservations never expire; a partition or process crash cannot establish completion.
-func (a Authority) Quiesce(ctx context.Context) error { return a.quiesce(ctx, true, "") }
+func (a Authority) Quiesce(ctx context.Context) error {
+	return a.quiesce(ctx, func(reservation) bool { return true })
+}
 
-func (a Authority) quiesce(ctx context.Context, mutations bool, retry string) error {
+func draining(f Fence) func(reservation) bool {
+	return func(r reservation) bool {
+		switch {
+		case r.Finished && r.Operation == acceptOperation+f.ID:
+			return false
+		case !r.Mutation || f.Kind == Policy:
+			return true
+		case f.Kind == Deletion:
+			return !r.Append || r.Epoch < f.Epoch
+		default:
+			return false
+		}
+	}
+}
+
+func (a Authority) quiesce(ctx context.Context, drains func(reservation) bool) error {
 	held, _ := ctx.Value(heldKey{}).(string)
 	for {
 		s, version, err := a.load(ctx)
@@ -240,10 +337,7 @@ func (a Authority) quiesce(ctx context.Context, mutations bool, retry string) er
 		}
 		busy := false
 		for id, r := range s.Active {
-			if id == held || (r.Finished && retry != "" && r.Operation == retry) {
-				continue
-			}
-			if mutations || !r.Mutation {
+			if id != held && drains(r) {
 				busy = true
 				break
 			}
@@ -265,13 +359,13 @@ type Permit struct {
 
 // Publish atomically checks the response's authority and reserves its transmission.
 func (a Authority) Publish(ctx context.Context, stamp Stamp) (*Permit, error) {
-	return a.reserve(ctx, stamp, false, nil, "", false)
+	return a.reserve(ctx, reserving{stamp: stamp})
 }
 
 // Mutate excludes concurrent effective deletion until replay and local completion finish.
 // Pending deletion or policy fences refuse all ordinary replay.
 func (a Authority) Mutate(ctx context.Context) (*Permit, error) {
-	return a.reserve(ctx, Stamp{}, true, nil, "", false)
+	return a.reserve(ctx, reserving{mutation: true})
 }
 
 // MutateAt admits a delayed audit or projection write only under its original current stamp.
@@ -280,67 +374,68 @@ func (a Authority) MutateAt(ctx context.Context, stamp Stamp) (*Permit, error) {
 	if stamp == (Stamp{}) {
 		return nil, ErrUnsafe
 	}
-	return a.reserve(ctx, stamp, true, nil, "", false)
+	return a.reserve(ctx, reserving{stamp: stamp, mutation: true})
 }
 
 // MutateUnder admits cleanup or replay belonging to the specified security fences.
 func (a Authority) MutateUnder(ctx context.Context, fences ...Fence) (*Permit, error) {
-	return a.reserve(ctx, Stamp{}, true, fences, "", false)
+	return a.reserve(ctx, reserving{mutation: true, fences: fences})
 }
 
-func (a Authority) reserve(ctx context.Context, stamp Stamp, mutation bool, fences []Fence, operation string, deletionResult bool) (*Permit, error) {
+type reserving struct {
+	stamp          Stamp
+	mutation       bool
+	fences         []Fence
+	operation      string
+	source         string
+	deletionResult bool
+	appending      bool
+	proof          proof
+}
+
+func (a Authority) reserve(ctx context.Context, want reserving) (*Permit, error) {
 	id, err := NewID()
 	if err != nil {
 		return nil, err
 	}
-	for {
-		s, version, err := a.load(ctx)
-		if err != nil {
-			return nil, err
+	err = a.write(ctx, &write{apply: func(s *state) error {
+		if want.proof.domain != "" && s.Access[want.proof.domain].ID != want.proof.trust.ID {
+			return errNoProof
 		}
-		if !mutation {
-			if s.Stamp != stamp {
-				return nil, ErrUnsafe
+		if !want.mutation {
+			if s.Stamp != want.stamp {
+				return ErrUnsafe
 			}
 			for _, f := range s.Pending {
-				if !deletionResult || f.Kind != Deletion {
-					return nil, ErrUnsafe
+				if !want.deletionResult || f.Kind != Deletion {
+					return ErrUnsafe
 				}
 			}
 		} else {
-			if stamp != (Stamp{}) && (s.Stamp != stamp || len(s.Pending) != 0) {
-				return nil, ErrUnsafe
+			if want.stamp != (Stamp{}) && (s.Stamp != want.stamp || len(s.Pending) != 0) {
+				return ErrUnsafe
 			}
-			for _, own := range fences {
+			for _, own := range want.fences {
 				if current, ok := s.Pending[own.ID]; !ok || current != own {
-					return nil, ErrUnsafe
+					return ErrUnsafe
 				}
 			}
 			for _, f := range s.Pending {
-				if f.Kind != Deletion && f.Kind != Policy {
-					continue
-				}
-				allowed := false
-				for _, own := range fences {
-					if own == f {
-						allowed = true
-					}
-				}
-				if !allowed {
-					return nil, ErrUnsafe
+				if (f.Kind == Policy || (f.Kind == Deletion && !want.appending)) && !slices.Contains(want.fences, f) {
+					return ErrUnsafe
 				}
 			}
 		}
-		s.Active[id] = reservation{Mutation: mutation, Operation: operation}
-		err = a.save(ctx, version, s, nil)
-		if errors.Is(err, inbox.ErrConflict) {
-			continue
+		s.Active[id] = reservation{Mutation: want.mutation, Append: want.appending, Operation: want.operation, Source: want.source, Owner: incarnation(a.Backend), Epoch: s.Epoch}
+		return nil
+	}})
+	if err != nil {
+		if !errors.Is(err, ErrUnsafe) && !errors.Is(err, errNoProof) {
+			a.Releases.owe(id)
 		}
-		if err != nil {
-			return nil, err
-		}
-		return &Permit{authority: a, id: id}, nil
+		return nil, err
 	}
+	return &Permit{authority: a, id: id}, nil
 }
 
 // Context marks nested security admission as part of this mutation.
@@ -350,21 +445,18 @@ func (p *Permit) Context(ctx context.Context) context.Context {
 
 // Release reports known completion. It must follow transmission or confirmed transaction completion.
 func (p *Permit) Release(ctx context.Context) error {
-	for {
-		s, version, err := p.authority.load(ctx)
-		if err != nil {
-			return err
-		}
-		if _, ok := s.Active[p.id]; !ok {
-			return nil
-		}
-		delete(s.Active, p.id)
-		err = p.authority.save(ctx, version, s, nil)
-		if errors.Is(err, inbox.ErrConflict) {
-			continue
-		}
-		return err
+	err := p.release(ctx)
+	if err != nil {
+		p.authority.Releases.owe(p.id)
 	}
+	return err
+}
+
+func (p *Permit) release(ctx context.Context) error {
+	return p.authority.write(ctx, &write{apply: func(s *state) error {
+		delete(s.Active, p.id)
+		return nil
+	}})
 }
 
 // Uncertain records that the synchronous callback returned without proving its transaction outcome.
@@ -389,11 +481,7 @@ func (p *Permit) Uncertain(ctx context.Context) error {
 }
 
 func (p *Permit) confirm(ctx context.Context, acceptedOperation string, changes []inbox.Change) error {
-	for {
-		s, version, err := p.authority.load(ctx)
-		if err != nil {
-			return err
-		}
+	retire := func(s *state) error {
 		own, ok := s.Active[p.id]
 		if !ok {
 			return ErrUnsafe
@@ -402,6 +490,19 @@ func (p *Permit) confirm(ctx context.Context, acceptedOperation string, changes 
 			if id == p.id || (r.Finished && r.Operation != "" && (r.Operation == own.Operation || r.Operation == acceptedOperation)) {
 				delete(s.Active, id)
 			}
+		}
+		return nil
+	}
+	if len(changes) == 0 {
+		return p.authority.write(ctx, &write{apply: retire})
+	}
+	for {
+		s, version, err := p.authority.load(ctx)
+		if err != nil {
+			return err
+		}
+		if err := retire(&s); err != nil {
+			return err
 		}
 		err = p.authority.save(ctx, version, s, changes)
 		if errors.Is(err, inbox.ErrConflict) {
@@ -538,5 +639,5 @@ func (a Authority) DeletionStamp(ctx context.Context) (Stamp, error) {
 // PublishDeletionResult reserves delivery of an authorized deletion outcome only.
 // It never permits a content response or a watch notification under a pending fence.
 func (a Authority) PublishDeletionResult(ctx context.Context, stamp Stamp) (*Permit, error) {
-	return a.reserve(ctx, stamp, false, nil, "", true)
+	return a.reserve(ctx, reserving{stamp: stamp, deletionResult: true})
 }

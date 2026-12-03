@@ -8,17 +8,32 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/kpenfound/hearsay/internal/audit"
 	"github.com/kpenfound/hearsay/internal/authorization"
 	"github.com/kpenfound/hearsay/internal/config"
 	"github.com/kpenfound/hearsay/internal/connector/ingress"
 	"github.com/kpenfound/hearsay/internal/control"
+	"github.com/kpenfound/hearsay/internal/db"
 	"github.com/kpenfound/hearsay/internal/deletion"
 	"github.com/kpenfound/hearsay/internal/service"
 	"github.com/kpenfound/hearsay/internal/window"
 )
 
-func windowRunners(ctx context.Context, cfg *config.Config, deps *Deps, owner bool) error {
+// SourcesParticipant names the window participant that hosts exactly these sources.
+func SourcesParticipant(sources []string) string {
+	names := slices.Clone(sources)
+	slices.Sort(names)
+	sum := sha256.Sum256([]byte(strings.Join(names, "\x00")))
+	return fmt.Sprintf("sources-%x", sum[:16])
+}
+
+func recoverOwner(ctx context.Context, safety authorization.Authority, deployment string, pool *pgxpool.Pool) error {
+	return safety.RecoverOwner(ctx, deployment, db.CommitBarrier(pool))
+}
+
+func windowRunners(ctx context.Context, cfg *config.Config, deps *Deps, access *hostedAccess, owner bool) error {
 	if cfg.Control.Mode == "" {
 		return nil
 	}
@@ -29,9 +44,7 @@ func windowRunners(ctx context.Context, cfg *config.Config, deps *Deps, owner bo
 				names = append(names, source.ID)
 			}
 		}
-		slices.Sort(names)
-		sum := sha256.Sum256([]byte(strings.Join(names, "\x00")))
-		name := fmt.Sprintf("sources-%x", sum[:16])
+		name := SourcesParticipant(names)
 		if err := control.Register(ctx, deps.Control, control.Participant{Name: name, Stage: control.Sources}); err != nil {
 			return err
 		}
@@ -47,7 +60,7 @@ func windowRunners(ctx context.Context, cfg *config.Config, deps *Deps, owner bo
 		if err := control.Register(ctx, deps.Control, control.Participant{Name: "audits", Stage: control.Housekeeping}); err != nil {
 			return err
 		}
-		security, err := service.SourceAuthorization(cfg.Repo, deps.Control, deps.Pool)
+		security, err := service.SourceAccessAuthorization(cfg.Repo, deps.Control, deps.Pool, access.source())
 		if err != nil {
 			return err
 		}
@@ -57,7 +70,7 @@ func windowRunners(ctx context.Context, cfg *config.Config, deps *Deps, owner bo
 				return err
 			}
 		}
-		coordinator := window.Coordinator{Backend: deps.Control, Clock: deps.WindowClock}
+		coordinator := window.Coordinator{Backend: deps.Control, Clock: deps.WindowClock, StageTimeout: deps.WindowStageTimeout}
 		deps.RunIngestion = func(ctx context.Context, drainer *ingress.Drainer) error {
 			return service.RunAll(ctx, map[string]service.RunFunc{
 				"audits": func(ctx context.Context) error {
@@ -83,6 +96,9 @@ func windowRunners(ctx context.Context, cfg *config.Config, deps *Deps, owner bo
 								return control.StageResult{}, err
 							}
 							safety := authorization.Authority{Backend: deps.Control, Digest: digest}
+							if err := recoverOwner(ctx, safety, cfg.Control.Deployment, deps.Pool); err != nil {
+								return control.StageResult{}, err
+							}
 							result, err := drainer.DrainThrough(ctx, a.Cutoff, a.Fence)
 							if err == nil && result.Complete() {
 								err = deletion.Recover(ctx, deps.Pool, cfg.Repo, safety)

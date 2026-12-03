@@ -70,7 +70,7 @@ func (a *Adapter) Accept(ctx context.Context, caller, identity string, payload [
 		return inbox.Receipt{}, fmt.Errorf("queuing source work: %w", inbox.ErrStorage)
 	}
 	appendWork := func(ctx context.Context) (inbox.Receipt, error) {
-		return a.Backend.Append(ctx, inbox.AppendRequest{Kind: a.Kind, Identity: identity, Owner: Owner(a.Source, caller), Payload: raw})
+		return Append(ctx, a.Backend, inbox.AppendRequest{Kind: a.Kind, Identity: identity, Owner: Owner(a.Source, caller), Payload: raw})
 	}
 	var receipt inbox.Receipt
 	if a.Guard != nil {
@@ -82,6 +82,29 @@ func (a *Adapter) Accept(ctx context.Context, caller, identity string, payload [
 		return inbox.Receipt{}, fmt.Errorf("queuing source work: %w", err)
 	}
 	return receipt, nil
+}
+
+type conditionKey struct{}
+
+// WithCondition makes [Append] commit only while a local state version holds. A
+// guard whose decision rests on that state sets it for the acceptance it admits.
+func WithCondition(ctx context.Context, condition inbox.Change) context.Context {
+	condition.CheckOnly, condition.Data = true, nil
+	return context.WithValue(ctx, conditionKey{}, condition)
+}
+
+// Append commits one record under the guard's condition. A condition that no longer
+// holds refuses with [inbox.ErrConflict] and commits nothing.
+func Append(ctx context.Context, backend inbox.Backend, request inbox.AppendRequest) (inbox.Receipt, error) {
+	condition, ok := ctx.Value(conditionKey{}).(inbox.Change)
+	if !ok {
+		return backend.Append(ctx, request)
+	}
+	result, err := backend.Accept(ctx, inbox.Batch{Appends: []inbox.AppendRequest{request}, Changes: []inbox.Change{condition}})
+	if err != nil {
+		return inbox.Receipt{}, err
+	}
+	return result.Receipts[0], nil
 }
 
 // Lookup returns only this caller's receipt in this source and payload kind.

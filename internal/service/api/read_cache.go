@@ -10,11 +10,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/kpenfound/hearsay/internal/authorization"
 	"github.com/kpenfound/hearsay/internal/control"
+	"github.com/kpenfound/hearsay/internal/inbox"
 	"github.com/kpenfound/hearsay/internal/service"
 	"github.com/kpenfound/hearsay/internal/telemetry"
 )
@@ -115,7 +117,17 @@ func (c *Calls) invalidateContent(ctx context.Context) error {
 		return err
 	}
 	_, err = control.Put(ctx, c.security.Backend, "read_content", control.Current, current.Version, 0, true)
-	return err
+	if !errors.Is(err, inbox.ErrConflict) {
+		return err
+	}
+	later, readErr := control.Read[bool](ctx, c.security.Backend, "read_content", control.Current)
+	if readErr != nil {
+		return readErr
+	}
+	if later.Version <= current.Version {
+		return err
+	}
+	return nil
 }
 
 func newReadCache() *readCache { return &readCache{current: newReadBank()} }
@@ -320,18 +332,56 @@ func (c *Calls) readGeneration(ctx context.Context, stamp authorization.Stamp) (
 }
 
 func (c *Calls) prepareReads(ctx context.Context, a control.Assignment) (control.StageResult, error) {
+	return c.prepareProjection(ctx,
+		func(ctx context.Context) error { return c.refreshReads(ctx, a) },
+		func(context.Context) error { c.cache.clear(false); return nil })
+}
+
+const projectionAttempts = 3
+
+func (c *Calls) prepareProjection(ctx context.Context, refresh, withhold func(context.Context) error) (control.StageResult, error) {
+	for attempt := 1; ; attempt++ {
+		_, untrusted := c.security.Snapshot(ctx)
+		err := refresh(ctx)
+		if err == nil {
+			return control.StageResult{Complete: true}, nil
+		}
+		if !errors.Is(err, errAuthority) && !errors.Is(err, authorization.ErrUnsafe) {
+			return control.StageResult{}, err
+		}
+		pending, pendingErr := c.security.Pending(ctx)
+		if pendingErr != nil {
+			return control.StageResult{}, errors.Join(err, pendingErr)
+		}
+		if len(pending) != 0 {
+			policy := slices.ContainsFunc(pending, func(f authorization.Fence) bool { return f.Kind == authorization.Policy })
+			if untrusted == nil || policy {
+				return control.StageResult{}, err
+			}
+			if err := withhold(ctx); err != nil {
+				return control.StageResult{}, err
+			}
+			return control.StageResult{Complete: true, Code: "withheld"}, nil
+		}
+		if attempt == projectionAttempts {
+			return control.StageResult{}, err
+		}
+	}
+}
+
+func (c *Calls) refreshReads(ctx context.Context, a control.Assignment) error {
 	stamp, err := c.security.Snapshot(ctx)
 	if err != nil {
-		return control.StageResult{}, err
+		return err
 	}
 	permit, err := c.security.MutateAt(ctx, stamp)
 	if err != nil {
-		return control.StageResult{}, err
+		return err
 	}
 	defer func() { _ = releaseReadPermit(ctx, permit) }()
 	version, err := c.readGeneration(ctx, stamp)
 	if err != nil {
-		return control.StageResult{}, err
+		return err
 	}
 	c.cache.clear(false)
 	c.cache.mu.Lock()
@@ -343,7 +393,7 @@ func (c *Calls) prepareReads(ctx context.Context, a control.Assignment) (control
 	bank := newReadBank()
 	for _, request := range requests {
 		if err := control.Check(ctx); err != nil {
-			return control.StageResult{}, err
+			return err
 		}
 		evaluation := &readEvaluation{refresh: true}
 		body, err := c.Call(context.WithValue(ctx, readEvaluationKey{}, evaluation), request.Caller, request.Name, request.Args)
@@ -352,29 +402,29 @@ func (c *Calls) prepareReads(ctx context.Context, a control.Assignment) (control
 			if errors.As(err, &refusal) && refusal.Status >= 400 && refusal.Status < 500 {
 				continue
 			}
-			return control.StageResult{}, fmt.Errorf("refreshing read projection: %w", err)
+			return fmt.Errorf("refreshing read projection: %w", err)
 		}
 		_, key, err := normalizeRead(request.Caller, request.Name, request.Args)
 		if err != nil {
-			return control.StageResult{}, err
+			return err
 		}
 		bank.put(readEntry{key: key, request: request, body: body, audit: evaluation.audit, stamp: stamp})
 	}
 	if err := control.Check(ctx); err != nil {
-		return control.StageResult{}, err
+		return err
 	}
 	current, err := c.security.Snapshot(ctx)
 	if err != nil || current != stamp {
-		return control.StageResult{}, errAuthority
+		return errAuthority
 	}
 	revision, err := control.Read[bool](ctx, c.security.Backend, "read_content", control.Current)
 	if err != nil || revision.Version != version.revision {
-		return control.StageResult{}, errAuthority
+		return errAuthority
 	}
 	c.cache.mu.Lock()
 	if stamp.RedactionEpoch < c.cache.redactionEpoch {
 		c.cache.mu.Unlock()
-		return control.StageResult{}, errAuthority
+		return errAuthority
 	}
 	c.cache.prepared, c.cache.preparation = bank, a
 	c.cache.preparedRevision = version.revision
@@ -382,9 +432,9 @@ func (c *Calls) prepareReads(ctx context.Context, a control.Assignment) (control
 	c.cache.mu.Unlock()
 	if err := releaseReadPermit(ctx, permit); err != nil {
 		c.cache.clear(false)
-		return control.StageResult{}, err
+		return err
 	}
-	return control.StageResult{Complete: true}, nil
+	return nil
 }
 
 func releaseReadPermit(ctx context.Context, permit *authorization.Permit) error {
@@ -450,7 +500,7 @@ func (c *Calls) reusableRead(ctx context.Context, caller Caller, name string, ar
 		return request, key, pub, nil, errInternal
 	}
 	if err := c.commitReadAudit(ctx, caller, entry.audit, body); err != nil {
-		return request, key, pub, nil, errInternal
+		return request, key, pub, nil, auditRefusal(ctx, name, err)
 	}
 	current, err := c.security.Snapshot(ctx)
 	if err != nil || current != stamp {

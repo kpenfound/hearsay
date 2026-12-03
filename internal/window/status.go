@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/kpenfound/hearsay/internal/authorization"
 	"github.com/kpenfound/hearsay/internal/control"
 	"github.com/kpenfound/hearsay/internal/inbox"
 )
@@ -15,6 +16,13 @@ const StateNamespace = "processing_window"
 type Task struct {
 	Assignment control.Assignment `json:"assignment"`
 	Complete   bool               `json:"complete"`
+}
+
+// StageTiming is one finished stage of the window in Progress, including retries.
+type StageTiming struct {
+	Stage     control.Stage `json:"stage"`
+	StartedAt time.Time     `json:"started_at"`
+	Duration  time.Duration `json:"duration"`
 }
 
 // Progress retains an interrupted window, its barriers and its next admitted retry.
@@ -30,17 +38,20 @@ type Progress struct {
 	Failure        string                    `json:"failure,omitempty"`
 	RetryAt        time.Time                 `json:"retry_at,omitempty"`
 	NextAt         time.Time                 `json:"next_at"`
+	Stages         []StageTiming             `json:"stages"`
+	EndedOverrun   time.Duration             `json:"ended_overrun"`
 	LastSuccessful control.PublishGeneration `json:"last_successful"`
 }
 
 // Status reports durable progress and local backlog without opening Postgres.
 type Status struct {
 	Progress
-	Backlog          inbox.Stats   `json:"backlog"`
-	StageDuration    time.Duration `json:"stage_duration"`
-	Overrun          time.Duration `json:"overrun"`
-	GenerationAge    time.Duration `json:"generation_age"`
-	OldestPendingAge time.Duration `json:"oldest_pending_age"`
+	Backlog          inbox.Stats               `json:"backlog"`
+	Security         authorization.Obligations `json:"security"`
+	StageDuration    time.Duration             `json:"stage_duration"`
+	Overrun          time.Duration             `json:"overrun"`
+	GenerationAge    time.Duration             `json:"generation_age"`
+	OldestPendingAge time.Duration             `json:"oldest_pending_age"`
 }
 
 // ReadStatus combines local durable status with scheduling ages.
@@ -53,7 +64,11 @@ func ReadStatus(ctx context.Context, backend inbox.Backend, now time.Time) (Stat
 	if err != nil {
 		return Status{}, err
 	}
-	out := Status{Progress: current.Value, Backlog: stats}
+	security, err := authorization.ReadObligations(ctx, backend)
+	if err != nil {
+		return Status{}, err
+	}
+	out := Status{Progress: current.Value, Backlog: stats, Security: security}
 	if stats.Handoff {
 		out.State = "blocked"
 		out.Failure = "ownership_commit_recovery"

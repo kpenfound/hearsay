@@ -15,11 +15,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kpenfound/hearsay/internal/httpserver"
 	"github.com/kpenfound/hearsay/internal/inbox"
 )
 
 const endpoint = "/private/v1"
-const maxResponse = 16 << 20
+const (
+	maxResponse     = 16 << 20
+	idleConnections = 32
+)
 
 // Private protocol refusals do not expose payloads or credentials.
 var (
@@ -247,7 +251,14 @@ func NewClient(base, token string, identity Identity) (*Client, error) {
 		len(token) < 32 || identity.Deployment == "" || identity.ConfigDigest == "" {
 		return nil, fmt.Errorf("configuring private client: %w", inbox.ErrInvalid)
 	}
+	var transport http.RoundTripper
+	if shared, ok := http.DefaultTransport.(*http.Transport); ok {
+		own := shared.Clone()
+		own.MaxIdleConnsPerHost = idleConnections
+		transport = own
+	}
 	return &Client{base: strings.TrimRight(base, "/"), token: token, identity: identity, http: &http.Client{
+		Transport:     transport,
 		Timeout:       40 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}, nil
@@ -307,32 +318,8 @@ func Serve(ctx context.Context, listener net.Listener, handler http.Handler) err
 	server := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 35 * time.Second,
 		WriteTimeout: 35 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16 << 10,
 		BaseContext: func(net.Listener) context.Context { return ctx }}
-	done := make(chan error, 1)
-	go func() {
-		err := server.Serve(listener)
-		if errors.Is(err, http.ErrServerClosed) {
-			err = nil
-		}
-		done <- err
-	}()
-	var serveErr error
-	finished := false
-	select {
-	case serveErr = <-done:
-		finished = true
-	case <-ctx.Done():
-	}
-	cancel()
-	closing, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer stop()
-	shutdownErr := server.Shutdown(closing)
-	if shutdownErr != nil {
-		shutdownErr = errors.Join(shutdownErr, server.Close())
-	}
-	if !finished {
-		serveErr = <-done
-	}
-	if err := errors.Join(serveErr, shutdownErr); err != nil {
+	server.RegisterOnShutdown(cancel)
+	if err := httpserver.Serve(ctx, server, listener); err != nil {
 		return fmt.Errorf("serving private control: %w", err)
 	}
 	return nil

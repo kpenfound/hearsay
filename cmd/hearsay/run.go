@@ -59,6 +59,7 @@ func commands() []command {
 		{"config", "validate [path]", "Check a configuration repository and say what is wrong with it.", runConfig},
 		{"diagnose", "database [--timeout duration]", "Intentionally connect to Postgres and validate its schema.", runDiagnose},
 		{"window-status", "", "Read processing progress and backlog through private control without Postgres.", runWindowStatus},
+		{"reconfigure", "--previous-config <path> --services-stopped", "Move stopped services' retained storage to another configuration.", runReconfigure},
 		{"migrate", "up|status|up-to <n>|down", "Apply schema migrations and exit.", runMigrate},
 		{"l0", "list|get <id>|count|tail", "Inspect the L0 event store.", runL0},
 		{"identities", "list [--json|--yaml]", "List unmapped and ambiguous source identities.", runIdentities},
@@ -469,6 +470,10 @@ func distillConcurrency(cfg *config.Config) int {
 const registryCloseTimeout = 30 * time.Second
 
 func runConnectors(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	return runConnectorsWithClock(ctx, args, stdout, stderr, nil, 0)
+}
+
+func runConnectorsWithClock(ctx context.Context, args []string, stdout, stderr io.Writer, clock window.Clock, stageTimeout time.Duration) error {
 	fs, cfg, configPath := newFlagSet(connectors.Name, stderr)
 	if err := controlFlags(fs, cfg, true); err != nil {
 		return err
@@ -503,10 +508,12 @@ func runConnectors(ctx context.Context, args []string, stdout, stderr io.Writer)
 	}
 	defer pool.Close()
 	return connectors.Run(ctx, cfg, connectors.Deps{
-		Sources:  sources,
-		Pool:     pool,
-		Registry: connectorRegistry(cfg.Repo.Principals, cfg.Repo.Sources),
-		Listen:   *listen,
+		Sources:            sources,
+		Pool:               pool,
+		Registry:           connectorRegistry(cfg.Repo.Principals, cfg.Repo.Sources),
+		Listen:             *listen,
+		WindowClock:        clock,
+		WindowStageTimeout: stageTimeout,
 	})
 }
 

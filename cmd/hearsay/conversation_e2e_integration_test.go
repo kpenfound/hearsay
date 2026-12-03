@@ -217,6 +217,19 @@ authority:
 }
 
 func TestConversationMemoryEndToEnd(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		separate bool
+	}{
+		{name: "one development process"},
+		{name: "separate services", separate: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) { runConversationMemory(t, tc.separate) })
+	}
+}
+
+func runConversationMemory(t *testing.T, separate bool) {
+	t.Helper()
 	stub := &conversationStub{}
 	stubServer := httptest.NewServer(stub)
 	t.Cleanup(stubServer.Close)
@@ -241,8 +254,20 @@ func TestConversationMemoryEndToEnd(t *testing.T) {
 
 	r := newE2ERun(t, tokens)
 	clock := &admittedStackClock{now: time.Now(), admit: make(chan struct{})}
-	stop, distillerAddr, assertAddr := r.startAllWithClock(dir, clock, "/healthz", "/readyz")
-	t.Logf("EVIDENCE: `hearsay all` (connectors %s, API %s, distiller %s, assertion worker %s), run in-process by cmd/hearsay's run() against Postgres, scratch database; model provider and Jev replaced by a local stub at %s", r.hooks, r.apiAddr, distillerAddr, assertAddr, stubServer.URL)
+	var stop func()
+	if separate {
+		services := newServiceStack(t, r, dir, database, clock)
+		services.start(fourServices...)
+		for _, name := range fourServices {
+			services.ready(name, "/readyz")
+		}
+		stop = func() { services.stop("api", "assert-worker", "distiller", "connectors") }
+		t.Logf("EVIDENCE: four separate processes over the private boundary and one retained inbox (%v), scratch database; model provider and Jev replaced by a local stub at %s", services.addrs, stubServer.URL)
+	} else {
+		var distillerAddr, assertAddr string
+		stop, distillerAddr, assertAddr = r.startAllWithClock(dir, clock, "/healthz", "/readyz")
+		t.Logf("EVIDENCE: `hearsay all` (connectors %s, API %s, distiller %s, assertion worker %s), run in-process by cmd/hearsay's run() against Postgres, scratch database; model provider and Jev replaced by a local stub at %s", r.hooks, r.apiAddr, distillerAddr, assertAddr, stubServer.URL)
+	}
 
 	as := func(who, agent, call string, args any) (int, []byte) {
 		t.Helper()
@@ -923,7 +948,7 @@ func TestConversationMemoryEndToEnd(t *testing.T) {
 	}
 	stop()
 	if t.Failed() {
-		t.Logf("hearsay all log:\n%s", r.stderr.String())
+		t.Logf("service log:\n%s", r.stderr.String())
 	}
 }
 

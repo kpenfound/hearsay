@@ -94,6 +94,13 @@ read-content revision. All API processes discard values prepared under an older
 revision without marking a content generation complete. Security epochs remain
 independent and continue to gate every read.
 
+A preparation that begins under a pending ingestion, re-sync or deletion fence
+withholds: it completes with code `withheld`, prepares no reads or watch histories
+and lets the window finish, because the fence can retire only in a later window.
+Reads stay refused until it does and then start cold. The watch boundary still
+advances over distilled events, so cursors stay continuous. A fence that begins
+during a preparation makes it incomplete, and a pending policy fence always does.
+
 The API also registers required `api-watches` projection work. Its independent
 serving and preparation banks each hold at most 128 authorized scope/filter
 requests, 8 MiB and 512 notifications per request. At most 128 calls wait locally.

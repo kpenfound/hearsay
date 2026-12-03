@@ -25,7 +25,7 @@ const (
 	pageBytes     = 8 << 20
 )
 
-var buckets = []string{"meta", "records", "identities", "receipts", "state", "cutoffs", "fences"}
+var buckets = []string{"meta", "records", "identities", "receipts", "state", "cutoffs", "fences", commitBucket}
 
 // Options bounds retained data. Directory must already exist on retained storage.
 type Options struct {
@@ -40,14 +40,20 @@ type Options struct {
 
 // Store owns an exclusively locked bbolt file. Close waits for all active operations.
 type Store struct {
-	mu      sync.RWMutex
-	handoff chan struct{}
-	barrier CommitBarrier
-	db      *bolt.DB
-	opts    Options
-	failed  error
-	changed chan struct{}
+	mu       sync.RWMutex
+	handoff  chan struct{}
+	barrier  CommitBarrier
+	db       *bolt.DB
+	opts     Options
+	owner    string
+	failed   error
+	changed  chan struct{}
+	retained accounting
 }
+
+// Incarnation identifies this open of the exclusively locked store. A retained
+// value that differs was recorded by an owner that no longer holds the store.
+func (s *Store) Incarnation() string { return s.owner }
 
 type identity struct {
 	Receipt Receipt `json:"receipt"`
@@ -94,7 +100,7 @@ func Open(ctx context.Context, opts Options) (_ *Store, err error) {
 		return nil, storage("opening inbox (one writer required)", err)
 	}
 	opened = db
-	s := &Store{db: db, opts: opts, changed: make(chan struct{}), handoff: make(chan struct{}, 1)}
+	s := &Store{db: db, opts: opts, owner: rand.Text(), changed: make(chan struct{}), handoff: make(chan struct{}, 1)}
 	if err = db.View(func(tx *bolt.Tx) error {
 		var found error
 		for e := range tx.Check() {
@@ -132,6 +138,13 @@ func Open(ctx context.Context, opts Options) (_ *Store, err error) {
 		return nil
 	}); err != nil {
 		return nil, storage("initializing inbox", err)
+	}
+	if err = db.View(func(tx *bolt.Tx) error {
+		var err error
+		s.retained, err = measure(tx)
+		return err
+	}); err != nil {
+		return nil, storage("measuring inbox", err)
 	}
 	dir, err := os.Open(opts.Directory)
 	if err != nil {
@@ -183,7 +196,7 @@ func (s *Store) read(ctx context.Context, fn func(*bolt.Tx) error) error {
 	return nil
 }
 
-func (s *Store) write(ctx context.Context, fence uint64, fn func(*bolt.Tx) error) error {
+func (s *Store) write(ctx context.Context, fence uint64, fn func(*transaction) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -195,22 +208,16 @@ func (s *Store) write(ctx context.Context, fence uint64, fn func(*bolt.Tx) error
 	if s.failed != nil {
 		return s.failed
 	}
+	applied := &transaction{}
 	err := s.db.Update(func(tx *bolt.Tx) error {
+		applied.Tx = tx
 		if fence != 0 && (number(tx, "fence") != fence || number(tx, "handoff") != 0) {
 			return ErrFenced
 		}
-		before, err := usage(tx)
-		if err != nil {
+		if err := fn(applied); err != nil {
 			return err
 		}
-		if err := fn(tx); err != nil {
-			return err
-		}
-		after, err := usage(tx)
-		if err != nil {
-			return err
-		}
-		if after > s.opts.MaxBytes && after > before {
+		if applied.bytes > 0 && s.retained.bytes+applied.bytes > s.opts.MaxBytes {
 			return ErrCapacity
 		}
 		return ctx.Err()
@@ -226,59 +233,13 @@ func (s *Store) write(ctx context.Context, fence uint64, fn func(*bolt.Tx) error
 		s.changed = make(chan struct{})
 		return s.failed
 	}
+	applied.commit(&s.retained)
 	close(s.changed)
 	s.changed = make(chan struct{})
 	return nil
 }
 
-func number(tx *bolt.Tx, key string) uint64 {
-	v := tx.Bucket([]byte("meta")).Get([]byte(key))
-	if len(v) != 8 {
-		return 0
-	}
-	return binary.BigEndian.Uint64(v)
-}
-
 func seqKey(n uint64) []byte { return binary.BigEndian.AppendUint64(nil, n) }
-
-func setNumber(tx *bolt.Tx, key string, n uint64) error {
-	return tx.Bucket([]byte("meta")).Put([]byte(key), seqKey(n))
-}
-
-func usage(tx *bolt.Tx) (int64, error) {
-	var total int64
-	for _, name := range buckets {
-		b := tx.Bucket([]byte(name))
-		if err := b.ForEach(func(k, v []byte) error {
-			n := len(k) + len(v) + 64
-			if name == "records" {
-				var r Record
-				if err := decode(v, &r); err != nil {
-					return err
-				}
-				r.Outcome, r.UpdatedAt = Outcome{}, time.Time{}
-				base, err := json.Marshal(r)
-				if err != nil {
-					return fmt.Errorf("measuring inbox record: %w", err)
-				}
-				n = len(k) + len(base) + 64 + recordReserve
-			}
-			total += int64(n)
-			return nil
-		}); err != nil {
-			return 0, err
-		}
-	}
-	return total, nil
-}
-
-func putJSON(b *bolt.Bucket, key []byte, value any) error {
-	data, err := json.Marshal(value)
-	if err != nil {
-		return fmt.Errorf("encoding inbox value: %w", err)
-	}
-	return b.Put(key, data)
-}
 
 func decode(data []byte, value any) error {
 	if err := json.Unmarshal(data, value); err != nil {
@@ -316,15 +277,15 @@ func (s *Store) Append(ctx context.Context, a AppendRequest) (Receipt, error) {
 // Accept atomically commits records and compare-and-swap checkpoint changes.
 func (s *Store) Accept(ctx context.Context, batch Batch) (BatchResult, error) {
 	var out BatchResult
-	apply := func(tx *bolt.Tx) error {
+	apply := func(tx *transaction) error {
 		var err error
 		out, err = s.accept(tx, batch)
 		return err
 	}
 	var err error
 	if slices.ContainsFunc(batch.Changes, func(c Change) bool { return c.Namespace == AssignmentNamespace && !c.CheckOnly }) {
-		err = s.transition(ctx, func(tx *bolt.Tx) (bool, error) {
-			if batch.Fence != 0 && number(tx, "fence") != batch.Fence {
+		err = s.transition(ctx, func(tx *transaction) (bool, error) {
+			if batch.Fence != 0 && number(tx.Tx, "fence") != batch.Fence {
 				return false, ErrFenced
 			}
 			for _, c := range batch.Changes {
@@ -349,7 +310,7 @@ func (s *Store) Accept(ctx context.Context, batch Batch) (BatchResult, error) {
 	return out, nil
 }
 
-func (s *Store) accept(tx *bolt.Tx, batch Batch) (BatchResult, error) {
+func (s *Store) accept(tx *transaction, batch Batch) (BatchResult, error) {
 	out := BatchResult{Receipts: []Receipt{}, Versions: []uint64{}}
 	if len(batch.Appends)+len(batch.Changes) == 0 || len(batch.Appends) > 128 || len(batch.Changes) > 128 {
 		return out, ErrInvalid
@@ -387,7 +348,7 @@ func (s *Store) accept(tx *bolt.Tx, batch Batch) (BatchResult, error) {
 			return out, ErrCapacity
 		}
 		current = State{Version: current.Version + 1, Data: c.Data}
-		if err := putJSON(b, key, current); err != nil {
+		if err := tx.putJSON("state", key, current); err != nil {
 			return out, err
 		}
 		out.Versions = append(out.Versions, current.Version)
@@ -395,7 +356,7 @@ func (s *Store) accept(tx *bolt.Tx, batch Batch) (BatchResult, error) {
 	return out, nil
 }
 
-func (s *Store) append(tx *bolt.Tx, a AppendRequest) (Receipt, error) {
+func (s *Store) append(tx *transaction, a AppendRequest) (Receipt, error) {
 	if !validKey(a.Kind) || !validKey(a.Owner) || !validKey(a.Identity) || len(a.Payload) > s.opts.MaxPayload {
 		return Receipt{}, ErrInvalid
 	}
@@ -414,29 +375,29 @@ func (s *Store) append(tx *bolt.Tx, a AppendRequest) (Receipt, error) {
 		}
 		return existing.Receipt, nil
 	}
-	if number(tx, "pending") >= uint64(s.opts.MaxPending) || number(tx, "sequence") == ^uint64(0) {
+	if number(tx.Tx, "pending") >= uint64(s.opts.MaxPending) || number(tx.Tx, "sequence") == ^uint64(0) {
 		return Receipt{}, ErrCapacity
 	}
 	var random [24]byte
 	if _, err := rand.Read(random[:]); err != nil {
 		return Receipt{}, err
 	}
-	r := Receipt{ID: hex.EncodeToString(random[:]), Sequence: number(tx, "sequence") + 1}
+	r := Receipt{ID: hex.EncodeToString(random[:]), Sequence: number(tx.Tx, "sequence") + 1}
 	now := time.Now().UTC()
 	record := Record{Receipt: r, AppendRequest: a, AcceptedAt: now, UpdatedAt: now, Outcome: Outcome{Status: Pending}}
-	if err := putJSON(tx.Bucket([]byte("records")), seqKey(r.Sequence), record); err != nil {
+	if err := tx.putRecord(record); err != nil {
 		return Receipt{}, err
 	}
-	if err := putJSON(identities, key, identity{Receipt: r, Hash: hash}); err != nil {
+	if err := tx.putJSON("identities", key, identity{Receipt: r, Hash: hash}); err != nil {
 		return Receipt{}, err
 	}
-	if err := tx.Bucket([]byte("receipts")).Put([]byte(r.ID), seqKey(r.Sequence)); err != nil {
+	if err := tx.put("receipts", []byte(r.ID), seqKey(r.Sequence)); err != nil {
 		return Receipt{}, err
 	}
-	if err := setNumber(tx, "sequence", r.Sequence); err != nil {
+	if err := tx.setNumber("sequence", r.Sequence); err != nil {
 		return Receipt{}, err
 	}
-	return r, setNumber(tx, "pending", number(tx, "pending")+1)
+	return r, tx.setNumber("pending", number(tx.Tx, "pending")+1)
 }
 
 // CaptureCutoff persists a fixed sequence for an idempotent window identity.
@@ -445,14 +406,13 @@ func (s *Store) CaptureCutoff(ctx context.Context, window string) (uint64, error
 		return 0, ErrInvalid
 	}
 	var cutoff uint64
-	err := s.write(ctx, 0, func(tx *bolt.Tx) error {
-		b := tx.Bucket([]byte("cutoffs"))
-		if v := b.Get([]byte(window)); v != nil {
+	err := s.write(ctx, 0, func(tx *transaction) error {
+		if v := tx.Bucket([]byte("cutoffs")).Get([]byte(window)); v != nil {
 			cutoff = binary.BigEndian.Uint64(v)
 			return nil
 		}
-		cutoff = number(tx, "sequence")
-		return b.Put([]byte(window), seqKey(cutoff))
+		cutoff = number(tx.Tx, "sequence")
+		return tx.put("cutoffs", []byte(window), seqKey(cutoff))
 	})
 	if err != nil {
 		return 0, err
@@ -467,22 +427,20 @@ func (s *Store) PendingThrough(ctx context.Context, cutoff, after uint64, limit 
 	}
 	out := []Record{}
 	err := s.read(ctx, func(tx *bolt.Tx) error {
-		c := tx.Bucket([]byte("records")).Cursor()
+		records := tx.Bucket([]byte("records"))
 		size := 0
-		for k, v := c.Seek(seqKey(after)); k != nil; k, v = c.Next() {
-			seq := binary.BigEndian.Uint64(k)
-			if seq > cutoff {
+		first, found := s.retained.find(after)
+		if found {
+			first++
+		}
+		for _, pending := range s.retained.pending[first:] {
+			if pending.sequence > cutoff {
 				break
 			}
-			if seq <= after {
-				continue
-			}
+			v := records.Get(seqKey(pending.sequence))
 			var r Record
 			if err := decode(v, &r); err != nil {
 				return err
-			}
-			if r.Outcome.Resolved() {
-				continue
 			}
 			if len(out) > 0 && size+len(v) > pageBytes {
 				break
@@ -539,14 +497,13 @@ func (s *Store) RecordOutcome(ctx context.Context, req OutcomeRequest) error {
 	if len(encoded) > recordReserve {
 		return ErrInvalid
 	}
-	return s.write(ctx, req.Fence, func(tx *bolt.Tx) error {
+	return s.write(ctx, req.Fence, func(tx *transaction) error {
 		key := tx.Bucket([]byte("receipts")).Get([]byte(req.Receipt))
 		if key == nil {
 			return ErrNotFound
 		}
-		b := tx.Bucket([]byte("records"))
 		var r Record
-		if err := decode(b.Get(key), &r); err != nil {
+		if err := decode(tx.Bucket([]byte("records")).Get(key), &r); err != nil {
 			return err
 		}
 		if r.Outcome == o {
@@ -556,7 +513,7 @@ func (s *Store) RecordOutcome(ctx context.Context, req OutcomeRequest) error {
 			return ErrConflict
 		}
 		if o.Resolved() {
-			if err := setNumber(tx, "pending", number(tx, "pending")-1); err != nil {
+			if err := tx.setNumber("pending", number(tx.Tx, "pending")-1); err != nil {
 				return err
 			}
 		}
@@ -564,7 +521,7 @@ func (s *Store) RecordOutcome(ctx context.Context, req OutcomeRequest) error {
 		if o.Status == Terminal && o.Code == "deleted" {
 			r.Payload, r.Redacted = nil, true
 		}
-		return putJSON(b, key, r)
+		return tx.putRecord(r)
 	})
 }
 
@@ -591,33 +548,32 @@ func (s *Store) AcquireFence(ctx context.Context, acquisition string) (uint64, e
 		return 0, ErrInvalid
 	}
 	var token uint64
-	err := s.transition(ctx, func(tx *bolt.Tx) (bool, error) {
+	err := s.transition(ctx, func(tx *transaction) (bool, error) {
 		v := tx.Bucket([]byte("fences")).Get([]byte(acquisition))
 		if v != nil {
 			token = binary.BigEndian.Uint64(v)
-			if token != number(tx, "fence") {
+			if token != number(tx.Tx, "fence") {
 				return false, ErrFenced
 			}
 			return false, nil
 		}
 		return true, nil
-	}, func(tx *bolt.Tx) error {
-		b := tx.Bucket([]byte("fences"))
-		if v := b.Get([]byte(acquisition)); v != nil {
+	}, func(tx *transaction) error {
+		if v := tx.Bucket([]byte("fences")).Get([]byte(acquisition)); v != nil {
 			token = binary.BigEndian.Uint64(v)
-			if token != number(tx, "fence") {
+			if token != number(tx.Tx, "fence") {
 				return ErrFenced
 			}
 			return nil
 		}
-		token = number(tx, "fence") + 1
+		token = number(tx.Tx, "fence") + 1
 		if token == 0 {
 			return ErrCapacity
 		}
-		if err := setNumber(tx, "fence", token); err != nil {
+		if err := tx.setNumber("fence", token); err != nil {
 			return err
 		}
-		return b.Put([]byte(acquisition), seqKey(token))
+		return tx.put("fences", []byte(acquisition), seqKey(token))
 	})
 	if err != nil {
 		return 0, err
@@ -629,7 +585,7 @@ func (s *Store) AcquireFence(ctx context.Context, acquisition string) (uint64, e
 // Minimal identity hashes stay charged to capacity so an expired retry cannot enqueue again.
 func (s *Store) Prune(ctx context.Context, now time.Time) (int, error) {
 	n := 0
-	err := s.write(ctx, 0, func(tx *bolt.Tx) error {
+	err := s.write(ctx, 0, func(tx *transaction) error {
 		b := tx.Bucket([]byte("records"))
 		c := b.Cursor()
 		for k, v := c.First(); k != nil; k, v = c.Next() {
@@ -647,10 +603,14 @@ func (s *Store) Prune(ctx context.Context, now time.Time) (int, error) {
 				return err
 			}
 			id.Expired = true
-			if err := putJSON(ids, key, id); err != nil {
+			if err := tx.putJSON("identities", key, id); err != nil {
 				return err
 			}
-			if err := tx.Bucket([]byte("receipts")).Delete([]byte(r.Receipt.ID)); err != nil {
+			receipts := tx.Bucket([]byte("receipts"))
+			if err := errors.Join(tx.replace("records", k, v, nil), tx.replace("receipts", []byte(r.Receipt.ID), receipts.Get([]byte(r.Receipt.ID)), nil)); err != nil {
+				return err
+			}
+			if err := receipts.Delete([]byte(r.Receipt.ID)); err != nil {
 				return err
 			}
 			if err := c.Delete(); err != nil {
@@ -671,32 +631,18 @@ func (s *Store) Stats(ctx context.Context) (Stats, error) {
 	var out Stats
 	err := s.read(ctx, func(tx *bolt.Tx) error {
 		out.Handoff = number(tx, "handoff") != 0
-		ledger, err := loadCommits(tx)
-		if err != nil {
-			return err
-		}
-		out.Reservations = ledger.active()
+		out.Reservations = int(number(tx, activeCommits))
 		out.Sequence, out.Pending, out.Fence = number(tx, "sequence"), int(number(tx, "pending")), number(tx, "fence")
-		out.Bytes, err = usage(tx)
-		if err != nil {
-			return err
-		}
-		return tx.Bucket([]byte("records")).ForEach(func(_, v []byte) error {
-			var r Record
-			if err := decode(v, &r); err != nil {
-				return err
-			}
-			if r.Outcome.Resolved() {
-				return nil
-			}
-			if r.Outcome.Status == Retryable {
+		out.Bytes = s.retained.bytes
+		for _, pending := range s.retained.pending {
+			if pending.retryable {
 				out.Retryable++
 			}
-			if out.Oldest.IsZero() || r.AcceptedAt.Before(out.Oldest) {
-				out.Oldest = r.AcceptedAt
+			if out.Oldest.IsZero() || pending.accepted.Before(out.Oldest) {
+				out.Oldest = pending.accepted
 			}
-			return nil
-		})
+		}
+		return nil
 	})
 	return out, err
 }

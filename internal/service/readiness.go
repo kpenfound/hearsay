@@ -90,7 +90,7 @@ func (r *Readiness) Status() LocalStatus {
 		stats := *r.backlog
 		out.Backlog = &stats
 	}
-	for _, component := range []string{"control", "storage_capacity", "database", "stage", "read_projection", "model"} {
+	for _, component := range []string{"control", "storage_capacity", "database", "stage", "read_projection", "watch_projection", "model"} {
 		failed := r.failures[component]
 		if component == "stage" {
 			for _, stageFailed := range r.stages {
@@ -105,6 +105,7 @@ func (r *Readiness) Status() LocalStatus {
 				"database":         "the last database operation failed",
 				"stage":            "the last processing stage failed",
 				"read_projection":  "read projections are unavailable",
+				"watch_projection": "watch projections are unavailable",
 				"model":            "the required model tier is unavailable",
 			}[component]
 			return out

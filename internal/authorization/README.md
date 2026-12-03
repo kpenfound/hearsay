@@ -44,11 +44,86 @@ contacts the owner atomically. A long-poll message, local channel or unchecked T
 cannot authorize delivery. Reconnection requires a fresh trusted snapshot and
 reauthorization of the result.
 
-The current implementation conservatively refuses serving across the deployment
-while any scope fence remains pending. Fences carry source/container metadata for
-cleanup and diagnosis. Unproven source visibility may therefore temporarily refuse
-unrelated reads. Conversation ingestion has fixed owner/agent ACLs under the
-configuration digest and needs only deletion exclusion.
+Serving is refused across the deployment while any scope fence remains pending.
+Fences carry source/container metadata for cleanup and diagnosis, so one source's
+unproven visibility also refuses unrelated reads. Acceptances that leave access
+unchanged therefore take no fence, as the next section defines. Conversation
+ingestion has fixed owner/agent ACLs under the configuration digest and takes none.
+
+## Accept events that change no access
+
+An accepted event is routine when replaying it cannot remove anyone's access to
+anything already held. `AdmissionGuard` decides that from local state alone:
+
+- The source's connector claims the source, container, artifact and access list
+  that replay will write (`connector.AccessClaimer`). Claims come from trusted
+  connector code over a validated request, never from a field saying the event is
+  additive. A deletion, tombstone, owed re-sync, unknown payload or connector
+  without claims has none.
+- A durable ledger per domain of sources holds what Postgres last proved: the
+  access lists each container's current visible revisions carry, and, where a
+  container holds several lists or artifact ids do not place an artifact, which
+  list each artifact is held under. `EstablishAccess` writes it in the admitted
+  `reconcile_authorization` stage from one repeatable-read snapshot, together
+  with every accepted and still unreplayed request of the domain.
+
+A claim is routine when its container already holds exactly that list, or holds
+nothing, and its artifact cannot be held under another one. The first half keeps
+readers whose access defers to the container; they must satisfy every list in it.
+The second keeps the artifact's own readers. An inherited list is resolved through
+the ledger, and a work project's propagated list must already be every child's.
+What a routine acceptance adds to the ledger commits before its append, so a lost
+response or failed append leaves only a wider comparison. Agent sources share one
+domain, because a session id held by two of them is refused as ambiguous.
+
+Everything else begins a fence before its append, exactly as an unproven event
+does. In the same transaction the fence narrows or drops what its domain proves:
+
+- A claimed ingestion change leaves the rest of its domain proven. Its artifact,
+  and whatever inherits from it, is not comparable again until the domain is
+  rebuilt, and every list of its container counts one holder less. The domain is
+  dropped when that would leave a list no proven holder, and when the request
+  propagates, has no claim or names a container that holds nothing.
+- A deletion or re-sync fence drops its source's domain, deployment-wide deletion
+  and policy fences drop all of them, and a configuration transition starts with
+  none. `Processing` fences leave L0 unchanged and keep every proof.
+
+A routine acceptance relies on one version of its domain's ledger. Its reservation
+checks that the domain is still proven, and the append itself is conditional on
+that version, so an event proven before a concurrent change is refused by storage
+and judged again. A changed source's fence also waits for every record of that
+source accepted before it, because admitted source work can replay ahead of its
+sequence.
+
+A domain is proven by a later window once no deletion, re-sync, policy change or
+interrupted acceptance touches it and its accepted requests can be accounted for.
+Rebuilding one that stayed proven leaves the earlier ledger in use until the new
+one replaces it. Until a domain is proven its acceptances fence. The window that
+proves it compares every accepted and still unreplayed request, in order, with the
+ledger it is about to use. Those that are routine under it lose their fences in the
+transaction that puts the ledger in use; a running mutation defers that to the
+window that replays them. The others keep theirs until that window.
+
+Retained proof belongs to its trust identity and survives restart; bootstrap
+fences every retained non-conversation record without consulting it. The ledger
+never grants access, orders replay, or completes a fence. Entity, hierarchy and
+alias effects of an event take place in distillation, assertion and follower
+stages under their own processing fences.
+
+| Source | What its claims rest on | What still fences |
+|---|---|---|
+| Agent session | The agent and person of the authenticated post, compared per session id across agent sources | An agent's first session for another person; a session id held by another pair or in another agent source |
+| Tracker | The project's configured list, the ticket's own `acl`, or the ticket a comment inherits from | A list the project does not hold yet, a ticket moved between lists, a comment whose ticket is unknown in a project with several lists, deletions |
+| Work, owner Work | The project's computed list; children inherit it | A project whose list changes or whose children differ, children of an unknown project, deletions |
+| GitHub | The repository's visibility in the signed delivery | A visibility change, a delivery owing a re-sync, deletions |
+| Slack | The channel's visibility the stream holds | A visibility change, message and reaction removals |
+| Discord | The channel's or private thread's list, compared per artifact | A list the channel does not hold yet (a new private thread), visibility changes, message and reaction removals |
+| Drive, Obsidian | Collected only inside admitted source work, where fences retire in the same window | Every changed artifact, inside the window |
+| Conversation | The configuration digest | Deletion |
+
+A domain compares at most 200,000 artifacts one by one and 1,024 container lists.
+Beyond the first limit, claims in a domain or container that holds several lists
+fence; beyond the second the domain stays unproven.
 
 ## Admit and finish security mutations
 
@@ -57,10 +132,33 @@ Interrupted admission leaves the fence pending; retry with the same ID.
 Completed IDs cannot be reused to admit another mutation. `Pending` supplies
 durable recovery obligations, without source payloads.
 
-Connector acceptance installs a fence before committing unproven source access.
+Connector acceptance installs a fence before committing source access it cannot
+prove unchanged.
 Admission reservations cover local append, and replay reservations cover the
 writer's actual Postgres transaction and durable local receipt outcome.
-Ordinary replay and acceptance cannot pass a deletion or policy fence.
+
+Ordinary replay cannot pass a deletion or policy fence. Acceptance cannot pass a
+policy fence, which refuses it in the transaction that would begin its own fence, so
+a refusal leaves nothing pending. A deletion fence admits the local append: it applies
+nothing, conflicts with no read (all are refused) and is replayed later under that
+deletion's rules. An event whose own fence has completed is refused until the deletion
+completes, because its retry has none to hold. A fence and the reservation for its
+append commit together. A deletion waits for the appends admitted before it began and
+for no later one, so arrivals cannot delay it and concurrent removals do not wait for
+each other in a cycle. A later removal takes its own fence and binds its own receipt.
+
+`SettleAbandoned` recovers an acceptance that ended without binding its fence: its
+drain was cancelled, storage refused it, its response was lost or its process died.
+Nothing is asked of the sender. The owner runs it at startup and as each window
+begins ingestion, and it decides only what the owner's storage proves: its own
+appends are durable or absent once they return, and a dead owner's have ended. A
+pending record of that event is bound to its fence. Otherwise the record was never
+appended or has already resolved, and the fence moves to an identity of its own that
+no later acceptance can bind. The next window retires it after the same derived
+verification as settled source work or a resolved removal. The sender's own retry
+begins a fresh fence. Running acceptances and reservations of other processes are
+left alone.
+
 Admitted ingestion/source recovery may accept and replay under the still-pending
 deletion fences. Each accepted source mutation binds only its own fence to its
 receipt; it cannot complete an operator deletion or another source obligation.
@@ -73,9 +171,11 @@ retire these finished attempts. Replay must use the receipt-serialized
 `PostgresWriter`; its database receipt lock and ledger establish that an earlier
 uncertain attempt has finished before confirming the retry. A callback still
 running, or an acquisition whose response was lost before the caller obtained its
-permit, cannot be retired this way. Process failure and elapsed time never retire
-a reservation. Such uncertainty blocks effective revocation until the participant
-is known finished; restarting the owner preserves that exclusion.
+permit, cannot be retired this way. `SettleAbandoned` retires the running owner's
+finished acceptances and `RecoverOwner` those of an owner process that exclusive
+storage proves dead. A client's failure and elapsed time never retire a reservation.
+Such uncertainty blocks effective revocation until the participant is known
+finished; restarting the owner preserves that exclusion.
 
 `Complete` requires the exact fence token, no outstanding reservations and
 transactionally checked durable completion evidence. The trusted caller owns
@@ -148,9 +248,13 @@ rebuilds, outstanding jobs and deletion journal residue. It tombstones pending
 reposts of permanently deleted message artifacts and normalized events at an
 operator-deleted event identity receive a minimal deleted outcome, including
 records beyond the ingestion cutoff. Distinct future event revisions and
-unrelated queued work stay pending. Source-specific requests that remain beyond
-the ingestion cutoff defer deletion capture to a later admitted replay; completion
-cannot retire their deletion fence while those payloads await their source rules.
+unrelated queued work stay pending. Cleanup reads through the last record accepted
+before retirement, so it also covers arrivals during the deletion, and retirement
+fails if another arrives meanwhile. Only a source can interpret its own queued
+requests. Those accepted before the deletion took effect (for a source removal,
+before its own receipt) defer its capture to a later admitted replay. Those accepted
+afterward do not, and their replay applies the source's deletion rules, like any
+arrival after completion.
 Cleanup then compacts resolved local payloads.
 Only an unchanged security guard and current assignment/ownership
 can retire that captured set. Later deletions and unsettled source work stay
@@ -182,10 +286,14 @@ and policy are immutable within a running process. Their digest binds every
 private request and retained authority. A mismatched process cannot join.
 
 Direct database/configuration edits require stopping and draining all serving and
-mutation participants before the edit. Apply the change through the supported
-restart/invalidation procedure with one matching configuration on all processes.
-Retained inbox configuration mismatches refuse startup; preserve and reconcile
-pending work and trust state during a coordinated configuration migration.
+mutation participants before the edit. Retained storage bound to another
+configuration refuses startup. `Transition` (used by `hearsay reconfigure` under
+exclusive storage and the commit barrier) starts trust for the next configuration
+and keeps every pending fence and settled completion. It adds a bootstrap fence,
+which startup replaces after re-fencing retained records and owed re-syncs, and one
+fence per source of either configuration, which a window retires after verifying
+that source's derived ACLs. Reservations of the stopped processes and proven access
+end with the old trust.
 Do not restart a subset with another digest, silently create empty storage,
 advance a content generation, or clear security state by hand. An abandoned
 reservation requires proof that its holder can no longer transmit or commit and

@@ -87,3 +87,23 @@ func (c *Connector) ReplayAccepted(ctx context.Context, sink connector.Sink, cal
 	}
 	return inbox.Outcome{Status: inbox.Committed, Code: "stored"}, nil
 }
+
+// AccessModel implements [connector.AccessClaimer]. Artifact ids begin with
+// their repository's full name.
+func (c *Connector) AccessModel() connector.AccessModel { return connector.AccessModel{Placed: true} }
+
+// AcceptedAccess implements [connector.AccessClaimer]. A delivery that owes a
+// re-sync makes no claim.
+func (c *Connector) AcceptedAccess(caller string, raw []byte) ([]connector.AccessClaim, error) {
+	if err := c.validateAccepted(caller, raw); err != nil {
+		return nil, err
+	}
+	var d resyncDelivery
+	if err := json.Unmarshal(raw, &d); err != nil {
+		return nil, fmt.Errorf("decoding webhook: %w", err)
+	}
+	if d.Container != "" {
+		return nil, errors.New("a re-sync makes no access claim")
+	}
+	return connector.ClaimEvents(d.Events...)
+}

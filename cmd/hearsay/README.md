@@ -12,6 +12,8 @@ The one binary Hearsay ships. Each process is a subcommand of it.
 | `hearsay init [--github-repo owner/name]... [--discord-guild id --discord-channel id...] [--slack-workspace id --slack-channel id...] [--drive-folder id]... [--force]` | Write a new team's single-file `hearsay.yaml` and a mode-0600 env file for its secrets. Prompts on a terminal; every prompt has a flag. No database. |
 | `hearsay config validate [path]` | Check a configuration repository. Prints every problem, with file and line. |
 | `hearsay window-status` | Read local processing progress, cutoff, backlog, failure, overrun and completed generation age through private control. No database connection. |
+| `hearsay reconfigure --previous-config <path> --config <path> --services-stopped [--source name]...` | Move the stopped owner's retained inbox to another configuration, keeping accepted work and security obligations. |
+| `hearsay diagnose database` | Connect to Postgres on purpose and verify the schema. |
 | `hearsay migrate up\|status\|up-to <n>\|down` | Schema migrations, then exit. `down` refuses without `--i-know`. |
 | `hearsay l0 list\|get <id>\|count\|tail` | Inspect the L0 event store. Read-only. |
 | `hearsay identities list [--json\|--yaml]` | List unresolved source identities and suggest principal mappings. Read-only. |
@@ -272,6 +274,12 @@ with content-free connection/operation counters; database or schema failure exit
 with an error. This is an operator diagnostic, not a readiness command. Deployed
 services validate the schema at startup and never migrate it; run `hearsay migrate
 up` separately before rollout. Development `all` remains the migration exception.
+
+`hearsay reconfigure` takes the owner's storage flags, the database URL and both
+configurations, and prints one JSON object. It refuses while an owner holds the
+storage and while a source the next configuration cannot settle has retained work.
+[docs/deploy.md](../../docs/deploy.md#changing-configuration) has the procedure,
+what the move keeps and how to roll it back.
 
 `hearsay window-status --config ./config --deployment <deployment> --control-url http://<private-owner>:8084` prints JSON through the authenticated private
 boundary. Supply the same private credential environment and loaded configuration

@@ -153,20 +153,17 @@ func auditReferences(value any) []string {
 	return refs
 }
 
-func pendingSourcePayloads(ctx context.Context, backend inbox.Backend, cutoff uint64) (bool, error) {
+func oldestSourcePayload(ctx context.Context, backend inbox.Backend, cutoff uint64) (uint64, error) {
 	var after uint64
 	for {
 		records, err := backend.PendingThrough(ctx, cutoff, after, 128)
-		if err != nil {
-			return false, err
-		}
-		if len(records) == 0 {
-			return false, nil
+		if err != nil || len(records) == 0 {
+			return 0, err
 		}
 		for _, record := range records {
 			after = record.Receipt.Sequence
 			if strings.HasPrefix(record.Kind, "ingest.") && record.Kind != ingress.EventKind && record.Kind != conversation.AcceptanceKind {
-				return true, nil
+				return after, nil
 			}
 		}
 	}

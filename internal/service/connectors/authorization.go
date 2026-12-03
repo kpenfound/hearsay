@@ -8,17 +8,39 @@ import (
 	"github.com/kpenfound/hearsay/internal/connector"
 	"github.com/kpenfound/hearsay/internal/connector/ingress"
 	"github.com/kpenfound/hearsay/internal/inbox"
+	"github.com/kpenfound/hearsay/internal/service"
 )
 
-func secureDeps(ctx context.Context, digest string, sources []connector.SourceConfig, deps *Deps) error {
+type hostedAccess struct{ runtime *connector.Runtime }
+
+func (h *hostedAccess) claims(env ingress.Envelope) (string, []connector.AccessClaim, bool) {
+	return h.runtime.AcceptedAccess(env.Source, env.Kind, env.Caller, env.Payload)
+}
+
+func (h *hostedAccess) source() service.SourceAccess {
+	return service.SourceAccess{Domains: func() []connector.AccessDomain { return h.runtime.AccessDomains() }, Claims: h.claims}
+}
+
+func secureDeps(ctx context.Context, digest, deployment string, sources []connector.SourceConfig, access *hostedAccess, deps *Deps) error {
 	if deps.Control == nil {
 		return nil
 	}
 	authority := authorization.Authority{Backend: deps.Control, Digest: digest}.WithSources(sources)
+	authority.Writes = authorization.NewWrites()
+	authority.Claims = access.claims
+	if err := authority.RecoverOwner(ctx, deployment, nil); err != nil {
+		return err
+	}
 	if err := authority.Initialize(ctx); err != nil {
 		return err
 	}
-	if err := authority.Reconcile(ctx); err != nil {
+	if deps.Resyncs == nil {
+		resyncs := connector.LocalResyncs{Backend: deps.Control}
+		if err := authority.RecoverResyncs(ctx, resyncs.Owe); err != nil {
+			return err
+		}
+	}
+	if err := reconcileAccepted(authority)(ctx); err != nil {
 		return err
 	}
 	admission, replay, resync := deps.AdmissionGuard, deps.ReplayGuard, deps.ResyncAdmission
@@ -76,4 +98,13 @@ func (s securedResyncs) Finish(ctx context.Context, source string, walk connecto
 		return true, nil
 	}
 	return false, errors.New("settled source obligation is missing")
+}
+
+func reconcileAccepted(authority authorization.Authority) func(context.Context) error {
+	return func(ctx context.Context) error {
+		if err := authority.SettleAbandoned(ctx); err != nil {
+			return err
+		}
+		return authority.Reconcile(ctx)
+	}
 }

@@ -35,6 +35,28 @@ type execution struct {
 	ExpiresAt    time.Time `json:"expires_at"`
 }
 
+// ReleaseExecutions returns changes that end the execution leases of stopped
+// participants. It is valid only under exclusive storage with every service stopped
+// and a new ownership fence committed with it.
+func ReleaseExecutions(ctx context.Context, backend inbox.Backend, names ...string) ([]inbox.Change, error) {
+	var changes []inbox.Change
+	for _, name := range names {
+		lease, err := Read[execution](ctx, backend, executions, name)
+		if err != nil {
+			return nil, err
+		}
+		if lease.Version == 0 || lease.Value == (execution{}) {
+			continue
+		}
+		change, err := Change(executions, name, lease.Version, execution{})
+		if err != nil {
+			return nil, err
+		}
+		changes = append(changes, change)
+	}
+	return changes, nil
+}
+
 // RunParticipant waits on the private boundary and executes only live assignments.
 // The coordinator supplies a unique assignment ID and a finite ExpiresAt, and
 // retries blocked work with a new assignment. A durable execution lease excludes

@@ -91,22 +91,12 @@ func (c *Connector) event(ctx context.Context, reader connector.ArtifactReader, 
 	ev.Kind = connector.KindIssue
 	switch r.Kind {
 	case "project":
-		if len(r.Repos) == 0 {
-			ev.ACL = connector.ACL{{Kind: connector.ACLIdentity, Source: c.source, NativeID: poster}}
-			if author.NativeID != poster {
-				ev.ACL = append(ev.ACL, connector.ACLEntry{Kind: connector.ACLIdentity, Source: c.source, NativeID: author.NativeID})
-			}
-		} else {
-			refs := make([]connector.ContainerRef, 0, len(r.Repos))
-			for _, repo := range r.Repos {
-				refs = append(refs, connector.ContainerRef{Source: repo.Source, NativeID: repo.Project})
-				ev.Payload.Touches = append(ev.Payload.Touches, connector.Touch{Source: repo.Source, Project: repo.Project})
-			}
-			refs, key, err := connector.CanonicalContainers(refs)
-			if err != nil {
-				return connector.Event{}, err
-			}
-			ev.ACL = connector.ACL{{Kind: connector.ACLContainers, NativeID: key, Containers: refs}}
+		var err error
+		if ev.ACL, err = c.projectACL(poster, author.NativeID, r.Repos); err != nil {
+			return connector.Event{}, err
+		}
+		for _, repo := range r.Repos {
+			ev.Payload.Touches = append(ev.Payload.Touches, connector.Touch{Source: repo.Source, Project: repo.Project})
 		}
 	case "workstream", "update":
 		project, ok, err := reader.CurrentArtifact(ctx, c.source, r.Project)
@@ -182,4 +172,23 @@ func (c *Connector) check(poster string, req Request) (string, error) {
 		}
 	}
 	return artifact, nil
+}
+
+func (c *Connector) projectACL(poster, author string, repos []Repo) (connector.ACL, error) {
+	if len(repos) == 0 {
+		acl := connector.ACL{{Kind: connector.ACLIdentity, Source: c.source, NativeID: poster}}
+		if author != poster {
+			acl = append(acl, connector.ACLEntry{Kind: connector.ACLIdentity, Source: c.source, NativeID: author})
+		}
+		return acl, nil
+	}
+	refs := make([]connector.ContainerRef, 0, len(repos))
+	for _, repo := range repos {
+		refs = append(refs, connector.ContainerRef{Source: repo.Source, NativeID: repo.Project})
+	}
+	refs, key, err := connector.CanonicalContainers(refs)
+	if err != nil {
+		return nil, err
+	}
+	return connector.ACL{{Kind: connector.ACLContainers, NativeID: key, Containers: refs}}, nil
 }

@@ -61,16 +61,42 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- printf "%s-config" (include "hearsay.fullname" .) -}}
 {{- end -}}
 
+{{- define "hearsay.configData" -}}
+{{- if eq (include "hearsay.configForm" .) "hearsayYaml" }}
+hearsay.yaml: {{ .Values.config.hearsayYaml | quote }}
+{{- else }}
+{{- $seen := dict }}
+{{- range $path, $content := .Values.config.files }}
+{{- if or (hasPrefix "/" $path) (has ".." (splitList "/" $path)) (gt (len (splitList "/" $path)) 2) }}
+{{- fail (printf "config.files: %q is not a path inside the configuration; the directory form is <directory>/<file>, one level deep" $path) }}
+{{- end }}
+{{- $key := include "hearsay.configKey" $path }}
+{{- if not (regexMatch "^[-._a-zA-Z0-9]+$" $key) }}
+{{- fail (printf "config.files: %q has a character a ConfigMap key cannot hold" $path) }}
+{{- end }}
+{{- if hasKey $seen $key }}
+{{- fail (printf "config.files: %q and %q would be the same ConfigMap key" (get $seen $key) $path) }}
+{{- end }}
+{{- $_ := set $seen $key $path }}
+{{ $key | quote }}: {{ $content | quote }}
+{{- end }}
+{{- end }}
+{{- end -}}
+
 {{- define "hearsay.configVolume" -}}
-{{- $form := include "hearsay.configForm" . -}}
+{{- include "hearsay.configVolumeFrom" (dict "root" . "name" (include "hearsay.configMapName" .)) -}}
+{{- end -}}
+
+{{- define "hearsay.configVolumeFrom" -}}
+{{- $form := include "hearsay.configForm" .root -}}
 {{- if eq $form "volume" -}}
-{{- toYaml .Values.config.volume -}}
+{{- toYaml .root.Values.config.volume -}}
 {{- else -}}
 configMap:
-  name: {{ include "hearsay.configMapName" . }}
+  name: {{ .name }}
   {{- if eq $form "files" }}
   items:
-    {{- range $path, $_ := .Values.config.files }}
+    {{- range $path, $_ := .root.Values.config.files }}
     - key: {{ include "hearsay.configKey" $path | quote }}
       path: {{ $path | quote }}
     {{- end }}
@@ -151,6 +177,9 @@ configMap:
 {{- end -}}
 {{- if and .Values.config.volume.persistentVolumeClaim (eq .Values.config.volume.persistentVolumeClaim.claimName (include "hearsay.inboxClaim" .)) -}}
 {{- fail "configuration must not mount the inbox claim into clients" -}}
+{{- end -}}
+{{- if and .Values.reconfigure.previousConfig.persistentVolumeClaim (eq .Values.reconfigure.previousConfig.persistentVolumeClaim.claimName (include "hearsay.inboxClaim" .)) -}}
+{{- fail "the previous configuration must not mount the inbox claim" -}}
 {{- end -}}
 {{- if not .Values.inbox.size -}}{{- fail "inbox.size is required" -}}{{- end -}}
 {{- if or (lt (int64 .Values.inbox.maxBytes) 4096) (lt (int .Values.inbox.maxPending) 1) (lt (int .Values.inbox.maxPayload) 1) (gt (int .Values.inbox.maxPayload) 4194304) (not .Values.inbox.outcomeRetention) -}}

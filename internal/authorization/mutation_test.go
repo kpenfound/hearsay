@@ -85,8 +85,19 @@ func TestAdmittedSourceAcceptanceKeepsDeletionObligationDistinct(t *testing.T) {
 				_, err := adapter.Accept(ctx, "sender", "revision", []byte(`{"kind":"issue"}`))
 				return err
 			}
-			if err := accept(t.Context()); !errors.Is(err, authorization.ErrUnsafe) {
+			receipt, err := adapter.Accept(t.Context(), "sender", "arrival", []byte(`{"kind":"issue"}`))
+			if err != nil {
 				t.Fatalf("unadmitted acceptance during deletion = %v", err)
+			}
+			arrived, err := adapter.Lookup(t.Context(), "sender", receipt.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := authority.ReplayGuard(t.Context(), arrived, func(context.Context) error {
+				t.Error("unadmitted replay crossed the pending deletion")
+				return nil
+			}); !errors.Is(err, authorization.ErrUnsafe) {
+				t.Fatalf("unadmitted replay during deletion = %v", err)
 			}
 			ctx, cancel := context.WithCancel(t.Context())
 			finished := make(chan error, 1)

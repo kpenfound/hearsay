@@ -202,9 +202,14 @@ func (c Coordinator) advance(ctx context.Context, current *control.Versioned[Pro
 	if p.Window.Stage == control.Projection {
 		return c.publish(ctx, current, fence)
 	}
+	p.finishStage(c.Clock.Now())
 	p.Window.Stage = stages[slices.Index(stages, p.Window.Stage)+1]
 	p.StageStartedAt, p.Tasks = c.Clock.Now(), nil
 	return c.save(ctx, current, fence)
+}
+
+func (p *Progress) finishStage(now time.Time) {
+	p.Stages = append(slices.Clone(p.Stages), StageTiming{Stage: p.Window.Stage, StartedAt: p.StageStartedAt, Duration: now.Sub(p.StageStartedAt)})
 }
 
 func participants(p Progress) []string {
@@ -295,8 +300,11 @@ func (c Coordinator) publish(ctx context.Context, current *control.Versioned[Pro
 		return err
 	}
 	p := &current.Value
-	p.LastSuccessful = control.PublishGeneration{WindowID: p.Window.ID, Generation: p.Generation, Fence: fence, CompletedAt: c.Clock.Now()}
-	p.State, p.Failure, p.RetryAt, p.NextAt = "complete", "", time.Time{}, nextBoundary(c.Clock.Now())
+	now := c.Clock.Now()
+	p.finishStage(now)
+	p.EndedOverrun = max(0, now.Sub(p.Boundary.Add(Cadence)))
+	p.LastSuccessful = control.PublishGeneration{WindowID: p.Window.ID, Generation: p.Generation, Fence: fence, CompletedAt: now}
+	p.State, p.Failure, p.RetryAt, p.NextAt = "complete", "", time.Time{}, nextBoundary(now)
 	progress, err := control.Change(StateNamespace, control.Current, current.Version, *p)
 	if err != nil {
 		return err

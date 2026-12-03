@@ -318,7 +318,8 @@ Rules:
   It keeps the serving bank separate and publishes the whole prepared bank
   only after the matching completed window, generation and ownership fence
   appear on the private boundary. Failed preparation exposes none of its
-  results. Expected missing or refused targets leave the hot set. A miss can
+  results. A preparation that begins while a security obligation waits for
+  a later window prepares nothing, so that window can run. Expected missing or refused targets leave the hot set. A miss can
   observe newer committed content without completing a generation.
   Responses include `freshness.generation`, `completed_at`, `age_seconds` and
   `origin`: `completed_window` for prepared results or `authoritative_read`
@@ -505,7 +506,12 @@ before becoming effective. Watches cancel on invalidation or lost trust.
 Disconnected clients, missed messages, pending fences and configuration
 mismatches grant no access; completed content generations grant no authorization.
 
-Source access changes and resync requests fence before acceptance. Derived
+Source access changes and resync requests fence before acceptance. An event whose
+connector claims the access Postgres was last verified to hold changes nobody's
+access and takes no fence, so reads and watches of the completed window continue
+while ordinary events arrive. Claims are made by connector code from a validated
+request and compared with durable local evidence; an event without a claim, a new
+list in a container, a moved artifact, a deletion and an owed re-sync fence. Derived
 processing stages fence changes to effective reach and visibility. Completion
 requires durable, checked security evidence; deletion fences persist through the
 responsible cleanup lifecycle. After source work the coordinator admits a durable
@@ -513,17 +519,21 @@ capture of exact settled source obligations before distillation. After assertion
 it admits an authoritative verification of all affected derived ACL provenance.
 Both retained and current source ACLs must cover each served grant. Missing or
 stale proof retains denial. Retirement checks unchanged security state and current
-assignment/ownership atomically; newer obligations remain pending. Neither an L0
-receipt nor a worker completion establishes this proof. The authority conservatively refuses serving
-across the deployment while an affected scope remains unproven. See the
+assignment/ownership atomically; newer obligations remain pending. A pending
+deletion refuses reads, replay and other writes but not local acceptance, so events
+keep arriving durably while it is completed. Neither an L0
+receipt nor a worker completion establishes this proof. The authority refuses serving
+across the deployment while any fenced scope remains unproven. See the
 [authorization contract](../internal/authorization/README.md).
 
 Configuration and principal/agent policy are immutable within each process.
 Direct database or configuration edits require a coordinated stop, drain,
 invalidation and restart of serving and mutation participants. One deployment
 uses one configuration digest; mismatched peers and retained storage refuse
-startup. Preserve pending work and security evidence during configuration
-migration rather than discarding retained state.
+startup. `hearsay reconfigure` moves retained storage to another configuration
+while every service is stopped: pending work, receipts, checkpoints and security
+obligations stay, trust starts over, and serving is refused until a window under
+the new configuration has verified every source.
 
 Four control points, from cheapest to most involved.
 

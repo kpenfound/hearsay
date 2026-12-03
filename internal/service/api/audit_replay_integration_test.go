@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"sync"
 	"testing"
 	"time"
 
@@ -177,5 +179,82 @@ func TestDeletionExcludesDelayedAuditAppendAndWarmResponse(t *testing.T) {
 	stats, err := fixture.backend.Stats(t.Context())
 	if err != nil || stats.Pending != 1 {
 		t.Fatal(fmt.Sprintf("stale audit appended after deletion: %+v, %v", stats, err))
+	}
+}
+
+type overtakenAudit struct {
+	inbox.Backend
+	once  sync.Once
+	first func() error
+	err   error
+}
+
+func (b *overtakenAudit) Accept(ctx context.Context, batch inbox.Batch) (inbox.BatchResult, error) {
+	if len(batch.Appends) > 0 && batch.Appends[0].Kind == "audit.event" {
+		b.once.Do(func() { b.err = b.first() })
+	}
+	if b.err != nil {
+		return inbox.BatchResult{}, b.err
+	}
+	return b.Backend.Accept(ctx, batch)
+}
+
+func TestReadRefusalsNameWhyTheAuditFailed(t *testing.T) {
+	session := api.Caller{Principal: "kyle", Agent: "shed", Session: "overtaken-audit"}
+	for _, tc := range []struct {
+		name    string
+		caller  api.Caller
+		call    string
+		args    func(*world) map[string]any
+		warm    bool
+		storage error
+		status  int
+		message string
+	}{
+		{"access changed during a warm bundle", kyle, "get_bundle", func(w *world) map[string]any { return map[string]any{"scope": w.scope} }, true, nil, http.StatusServiceUnavailable, "current authorization is unavailable"},
+		{"access changed during a cold bundle", kyle, "get_bundle", func(w *world) map[string]any { return map[string]any{"scope": w.scope} }, false, nil, http.StatusServiceUnavailable, "current authorization is unavailable"},
+		{"access changed during a warm handle", session, "get_l1", func(w *world) map[string]any { return map[string]any{"id": w.issue} }, true, nil, http.StatusServiceUnavailable, "current authorization is unavailable"},
+		{"access changed during a cold handle", session, "get_l1", func(w *world) map[string]any { return map[string]any{"id": w.issue} }, false, nil, http.StatusServiceUnavailable, "current authorization is unavailable"},
+		{"access changed during a refused handle", session, "get_l1", func(*world) map[string]any { return map[string]any{"id": "absent"} }, false, nil, http.StatusServiceUnavailable, "current authorization is unavailable"},
+		{"storage failed during a warm bundle", kyle, "get_bundle", func(w *world) map[string]any { return map[string]any{"scope": w.scope} }, true, errors.New("disk failed"), http.StatusInternalServerError, "the call failed; the server log says why"},
+		{"storage failed during a cold handle", session, "get_l1", func(w *world) map[string]any { return map[string]any{"id": w.issue} }, false, errors.New("disk failed"), http.StatusInternalServerError, "the call failed; the server log says why"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, _ := projectionWorld(t)
+			endpoint := w.sessionEndpoint(t, session.Session)
+			endpoint.post(t, connector.KindAgentSession, map[string]any{"phase": "start"}, endpoint.started)
+			value, _ := auditFixtures.Load(w.calls)
+			fixture := value.(auditFixture)
+			digest, err := fixture.repo.SecurityDigest()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.warm {
+				w.http(t, tc.caller, tc.call, tc.args(w))
+			}
+			held := &overtakenAudit{Backend: fixture.backend, first: func() error {
+				if tc.storage != nil {
+					return tc.storage
+				}
+				_, err := authorization.Authority{Backend: fixture.backend, Digest: digest}.Begin(t.Context(), "narrowed", "*", authorization.Resync)
+				return err
+			}}
+			before, err := fixture.backend.Stats(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := w.calls.WithAuthorization(t.Context(), held); err != nil {
+				t.Fatal(err)
+			}
+			body, err := w.calls.Call(t.Context(), tc.caller, tc.call, mustJSON(t, tc.args(w)))
+			var refusal *api.Error
+			if body != nil || !errors.As(err, &refusal) || refusal.Status != tc.status || refusal.Message != tc.message {
+				t.Fatalf("%s = %s, %v; want %d %s", tc.call, body, err, tc.status, tc.message)
+			}
+			after, err := fixture.backend.Stats(t.Context())
+			if err != nil || after.Pending != before.Pending {
+				t.Fatalf("refused read left %d audits after %d, %v", after.Pending, before.Pending, err)
+			}
+		})
 	}
 }
