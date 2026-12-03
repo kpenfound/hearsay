@@ -36,7 +36,10 @@ a count limit of 1 through 128. Pages also have an 8 MiB encoded byte target.
 Pending and retryable records remain unresolved. Only a confirmed committed or
 valid terminal outcome resolves replay; the business replay writer decides which
 outcome is valid and records it after its authoritative transaction commits.
-Resolved outcomes are immutable except for identical retries.
+Resolved outcomes are immutable except for identical retries. Outcome codes are
+at most 128 bytes and references at most 2048 bytes, covering the full encoded
+L0 event identity. The encoded outcome must fit its 4096-byte reserved space;
+refused outcomes leave the record unresolved.
 
 ## Retain or refuse
 

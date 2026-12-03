@@ -19,7 +19,14 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/kpenfound/hearsay/internal/bundle"
+	"github.com/kpenfound/hearsay/internal/config"
+	"github.com/kpenfound/hearsay/internal/connector/conversation"
+	"github.com/kpenfound/hearsay/internal/connector/ingress"
+	"github.com/kpenfound/hearsay/internal/control"
+	"github.com/kpenfound/hearsay/internal/db"
 	"github.com/kpenfound/hearsay/internal/db/dbtest"
+	"github.com/kpenfound/hearsay/internal/inbox"
+	"github.com/kpenfound/hearsay/internal/l0"
 	"github.com/kpenfound/hearsay/internal/l1"
 	"github.com/kpenfound/hearsay/internal/service/api"
 )
@@ -277,6 +284,7 @@ func TestConversationMemoryEndToEnd(t *testing.T) {
 	type stored struct {
 		EventID string `json:"event_id"`
 		Status  string `json:"status"`
+		Code    string `json:"code"`
 	}
 	conversationBase := time.Date(2026, 11, 20, 9, 0, 0, 0, time.UTC)
 	message := func(exchange, role, text string, minutes int, interrupted bool) map[string]any {
@@ -287,9 +295,65 @@ func TestConversationMemoryEndToEnd(t *testing.T) {
 		}
 		return m
 	}
+	repo, err := config.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend, err := control.NewClient("http://"+r.controlAddr, "e2e-private-service-credential-32bytes", control.Identity{Deployment: "e2e", ConfigDigest: repo.Digest})
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayPool, err := db.Connect(t.Context(), database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(replayPool.Close)
+	var conv *conversation.Connector
+	for _, src := range repo.Sources {
+		if src.ID == "kern" {
+			conv, err = conversation.New(src, repo.Principals, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if conv == nil {
+		t.Fatal("conversation source is not configured")
+	}
+	writer := &ingress.PostgresWriter{Pool: replayPool, Replay: func(ctx context.Context, tx pgx.Tx, kind string, env ingress.Envelope) (inbox.Outcome, error) {
+		if kind != conversation.AcceptanceKind || env.Source != "kern" {
+			return inbox.Outcome{}, fmt.Errorf("unexpected ingestion payload %s from %s", kind, env.Source)
+		}
+		return conv.ReplayAccepted(ctx, l0.New(tx), env.Caller, env.Payload)
+	}}
+	drainer := ingress.Drainer{Backend: backend, Writer: writer}
 	hook := func(body map[string]any) (int, string) {
 		t.Helper()
-		return postTo("kern", tokens["kern"], body)
+		code, raw := postTo("kern", tokens["kern"], body)
+		if code != http.StatusAccepted {
+			return code, raw
+		}
+		var queued conversation.Accepted
+		if err := json.Unmarshal([]byte(raw), &queued); err != nil || queued.Status != conversation.Queued || queued.Receipt == nil {
+			t.Fatalf("POST = %s, %v; want queued receipt", raw, err)
+		}
+		cutoff, err := backend.CaptureCutoff(t.Context(), queued.Receipt.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result, err := drainer.DrainThrough(t.Context(), cutoff, 0); err != nil || !result.Complete() {
+			t.Fatalf("explicit ingestion drain = %+v, %v", result, err)
+		}
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+r.hooks+"/hooks/kern/receipts/"+queued.Receipt.ID, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+tokens["kern"])
+		lookupCode, out := r.do(req)
+		if lookupCode != http.StatusOK {
+			t.Fatalf("receipt lookup = %d %s", lookupCode, out)
+		}
+		return code, out
 	}
 	eventCount := func(source string) int {
 		t.Helper()
@@ -431,8 +495,8 @@ func TestConversationMemoryEndToEnd(t *testing.T) {
 	for _, m := range script {
 		code, raw := hook(message(m.exchange, m.role, m.text, m.minute, m.interrupted))
 		var got stored
-		if code != http.StatusAccepted || json.Unmarshal([]byte(raw), &got) != nil || got.EventID == "" || got.Status != "stored" {
-			t.Fatalf("POST /hooks/kern %s:%s = %d %s, want 202 stored with an event id", m.exchange, m.role, code, raw)
+		if code != http.StatusAccepted || json.Unmarshal([]byte(raw), &got) != nil || got.EventID == "" || got.Status != "committed" || got.Code != "stored" {
+			t.Fatalf("POST /hooks/kern %s:%s = %d %s, want 202 queued and a committed stored receipt", m.exchange, m.role, code, raw)
 		}
 		ids[m.exchange+":"+m.role] = got.EventID
 		all = append(all, got.EventID)
@@ -512,7 +576,7 @@ func TestConversationMemoryEndToEnd(t *testing.T) {
 
 	before = eventCount("kern")
 	if code, raw := hook(message("x1", "owner", "Please look at flights for the Lisbon trip in March.", 5, false)); code != http.StatusAccepted || !strings.Contains(raw, ids["x1:owner"]) || !strings.Contains(raw, `"unchanged"`) {
-		t.Errorf("an identical re-post = %d %s, want 202 unchanged naming %s", code, raw, ids["x1:owner"])
+		t.Errorf("an identical re-post = %d %s, want a committed unchanged receipt naming %s", code, raw, ids["x1:owner"])
 	}
 	if after := eventCount("kern"); after != before {
 		t.Errorf("an identical re-post wrote %d events", after-before)
@@ -779,8 +843,8 @@ func TestConversationMemoryEndToEnd(t *testing.T) {
 		{"the answer", message("x2", "assistant", script[5].text, 10, false)},
 	} {
 		code, raw := hook(c.body)
-		if code != http.StatusGone || !strings.Contains(raw, `"deleted"`) {
-			t.Errorf("re-posting the deleted message %s = %d %s, want 410 deleted", c.name, code, raw)
+		if code != http.StatusAccepted || !strings.Contains(raw, `"terminal"`) || !strings.Contains(raw, `"deleted"`) {
+			t.Errorf("re-posting the deleted message %s = %d %s, want 202 queued and a terminal deleted receipt", c.name, code, raw)
 		}
 	}
 	if after := eventCount("kern"); after != before {
@@ -797,7 +861,7 @@ func TestConversationMemoryEndToEnd(t *testing.T) {
 			t.Errorf("get_l0 of %s after the re-posts = %d %s, want 404", id, code, raw)
 		}
 	}
-	t.Logf("EVIDENCE: re-posts of the deleted exchange answered 410 deleted and wrote no event (%d events in the source)", before)
+	t.Logf("EVIDENCE: re-posts of the deleted exchange resolved as terminal deleted and wrote no event (%d events in the source)", before)
 
 	t.Logf("EVIDENCE: the stub answered %v; no real model or Jev is reachable from this test", stub.counts())
 	for _, name := range []string{"conversation_topics", "l1_conversation_segment", "l1_issue", "l2_assertions", "judgment"} {

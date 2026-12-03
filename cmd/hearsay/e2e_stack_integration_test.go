@@ -64,6 +64,7 @@ func (r *e2eRun) startAll(dir string, probes ...string) (stop func(), distillerA
 	dataDir := t.TempDir()
 	t.Setenv("HEARSAY_CONTROL_TOKEN", "e2e-private-service-credential-32bytes")
 	controlAddr := freeAddr(t)
+	r.controlAddr = controlAddr
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() {

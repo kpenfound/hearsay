@@ -634,6 +634,84 @@ distinguish reaction removals from other tombstones. The gesture applies to the
 containing chat thread or burst document. A third chat source provides its
 own decoder and registry entry; the worker has no source-specific cases.
 
+### Durable asynchronous acceptance and replay
+
+An asynchronous ingestion acknowledgement is a local durable commit. It does
+not establish that L0 or its derived knowledge is current. Authentication,
+source permission, body validation and the ingest allowlist precede that commit;
+acceptance and authenticated receipt lookup perform no Postgres operations.
+Conversation HTTP ingestion uses this contract.
+
+The shared interfaces in `internal/connector` are:
+
+```go
+type Acceptance interface {
+    Accept(ctx context.Context, caller, identity string, payload []byte) (inbox.Receipt, error)
+    Lookup(ctx context.Context, caller, receipt string) (inbox.Record, error)
+}
+
+type AcceptanceFactory func(source, kind string, validate func(string, []byte) error) Acceptance
+
+type QueuedPusher interface {
+    HandlerQueued(AcceptanceFactory) http.Handler
+}
+
+type AcceptedReplayer interface {
+    ReplayAccepted(context.Context, Sink, string, []byte) (inbox.Outcome, error)
+}
+```
+
+`QueuedPusher` accompanies a source's `Pusher` interface. A durable runtime mounts
+its queued handler at `/hooks/<source id>` and its receipt paths beneath it.
+`internal/connector/ingress.Factory` binds an inbox backend and a database-free
+admission guard to each source validator. A validator receives an authenticated
+caller identity from trusted connector code and rejects unauthorized or invalid
+payloads immediately. `ingress.Events` validates normalized events against the
+source, declared kinds, allowlist and a supplied caller authorization function.
+It refuses denied containers before durable acceptance. Source-specific
+checkpoint state machines remain with their runtime.
+
+Acceptance kinds use the `ingest.` prefix. The stored envelope binds the payload
+to its source and authenticated caller; receipt and idempotency identity are
+scoped to both and the payload kind. An uncertain transport result is retried
+with the same identity and payload bytes. A changed payload under that identity
+is refused. New logical deliveries use new identities, even when their content
+matches an earlier revision. Source cursors advance only after every covered
+record is durably accepted; `inbox.Backend.Accept` can commit records and local
+checkpoint changes atomically. A queued result does not authorize a checkpoint
+to skip work that failed acceptance.
+
+Receipts distinguish `pending`, `retryable`, `committed` and `terminal`.
+`committed` carries the eventual `stored` or `unchanged` result and event id;
+`terminal` carries a permitted deterministic refusal such as `deleted` or a
+fixed event identity's `rewrite`. Transient and unknown errors remain retryable.
+HTTP lookup exposes safe receipt/outcome fields only, never the accepted record
+payload. Unknown, expired and foreign receipts receive the same not-found
+answer. Resolved receipts follow configured inbox outcome retention; unresolved
+records never expire. Expiry is not evidence that ingestion succeeded, and an
+expired acceptance identity cannot silently create another delivery.
+
+The coordinator captures one durable sequence cutoff and calls
+`ingress.Drainer.DrainThrough(ctx, cutoff, fence)`. One admitted drainer processes
+captured ingestion in sequence order, stopping at the first unresolved record;
+records above the cutoff await another window. Its result counts committed and
+valid-terminal work in the pass and all unresolved captured ingestion. Downstream
+admission requires both a nil error and `result.Complete()`, which requires a
+verified barrier check. A default result, retryable status or failed page read
+cannot open the barrier. Non-ingestion inbox kinds have separate participants.
+
+`ingress.PostgresWriter` records a receipt ledger in the same transaction as L0
+and any source-specific `queue.Enqueue` effects. Source replay handlers receive
+that transaction; conversation uses its artifact serializer within it. The
+local committed/terminal outcome is recorded only after confirmed Postgres
+commit. Recovery after commit and before local acknowledgement reads the
+ledger's original outcome and skips the mutation, preserving event identity,
+revision history, tombstones and job effects. Unknown commit results stay
+unresolved until that recovery determines the result. Admission and replay guard
+hooks let security owners fence mutations through the relevant commits; ordinary
+content queueing does not defer a visibility reduction's safety obligations.
+Synchronous commands and explicit mutations retain their own synchronous rules.
+
 ```go
 type Factory func(ctx context.Context, src SourceConfig) (Connector, error)
 
@@ -2025,8 +2103,8 @@ absent otherwise.
 
 **Revisions.** Each post is a revision of its artifact whose token is a hash of
 the words, `time`, the mark, the author, the ACL and the revision it follows.
-Posting the artifact's current content again writes nothing and answers the
-current revision's id. Changed text, or any other change to the content, is a
+Replaying the artifact's current content again writes nothing and records the
+current revision's id in its committed receipt. Changed text, or any other change to the content, is a
 new revision that becomes the current one, and is never a conflict: voice mode
 rewrites a rendering after the turn, and the last post is the one L0 serves.
 Words that come back after another revision are a new revision, not the first
@@ -2038,36 +2116,63 @@ to take a message back belongs.
 **Deleted messages stay deleted.** The owner of the source can delete messages
 with the API's `delete` call (docs/design.md, [The `delete` call](design.md#the-delete-call)),
 which redacts every revision of each message named and records one deletion. A
-message so deleted is closed to the source: a post of it, with the same text or
-changed text, writes nothing and is answered `410` with `{"code": "deleted",
-"status": "deleted"}`. The artifact is the message, so only that message is
+message so deleted is closed to the source: replay of a queued post, with the
+same text or changed text, writes nothing and resolves its receipt as
+`{"status": "terminal", "code": "deleted"}`. The artifact is the message, so only that message is
 closed; the other role of the exchange and every other exchange are not. This is
 the one place the contract departs from admitting a new revision after an
-operator deletion, and it holds for a post that overlaps the deletion: the
+operator deletion, and it holds for replay that overlaps the deletion: the
 source's sink serializes each artifact's write with its deletion, so the
-deleted-check and the write are one step under one lock. A post that gets the
+deleted-check and the write are one step under one lock. A replay that gets the
 artifact first is redacted by the deletion that follows it, and one that gets it
 second finds it deleted, so once both have finished no readable revision of the
 artifact exists. The check is on the artifact's deleted rows, which keep their
 ids, times and kinds, so it holds however many revisions were posted. The agent
 session source and every other source are not closed this way.
 
-**Responses.** Each refusal has a JSON body `{"error": "...", "code": "..."}`
-and writes nothing.
+**Responses.** Valid posts return `202` only after the local durable inbox
+commit, with `{"status":"queued","receipt":{"id":"<receipt>","sequence":1}}`
+and a `Location: /hooks/<source id>/receipts/<receipt>` header. No Postgres
+operation is performed on acceptance. The eventual event id depends on replay
+order and is supplied by the receipt after the ingestion window.
 
-| Status | Body | When |
+An optional `Idempotency-Key` is 1 to 256 bytes without surrounding whitespace.
+Retries after an uncertain response reuse the key and request. The same source,
+agent and key with the same normalized request returns the same receipt;
+different content is `409 identity_conflict`. Without a key each request is a
+new delivery. Times are normalized to UTC microseconds before acceptance.
+
+Each refusal has a JSON body `{"error":"...","code":"..."}` and accepts no
+work.
+
+| Status | Code | When |
 |---|---|---|
-| 202 | `{"event_id": "<id>", "status": "stored"}` | a new message, or a new revision, was written |
-| 202 | `{"event_id": "<id>", "status": "unchanged"}` | the current revision already says this; nothing was written |
-| 400 | `code: invalid_request` | a malformed body, an unknown field, a missing or invalid field, `interrupted` on `assistant` |
-| 401 | `code: unauthorized` | no bearer token, or one that is not an agent's |
-| 403 | `code: forbidden` | an agent the source does not allow, or an `owner` other than the configured one |
-| 405 | `code: method_not_allowed` | anything but POST |
-| 410 | `{"code": "deleted", "status": "deleted"}` | the message was deleted through the owner deletion call, which closes the source against it; nothing is written, whether the text is the same or changed |
-| 413 | `code: too_large` | the body exceeds the push limit |
+| 400 | `invalid_request` | malformed body, unknown field, invalid or missing field, invalid idempotency key |
+| 401 | `unauthorized` | no bearer token, or one that is not an agent's |
+| 403 | `forbidden` | agent not allowed by the source, or another owner |
+| 405 | `method_not_allowed` | method other than POST or receipt GET |
+| 409 | `identity_conflict` | acceptance identity already holds different content |
+| 410 | `expired` | acceptance identity has passed resolved-outcome retention |
+| 413 | `too_large` | body exceeds the push limit |
+| 503 | `internal` | durable storage is unavailable or refuses capacity |
 
-Authentication and the agent's permission are decided before the body is read,
-so a disallowed agent is refused 403 whatever it sent.
+`GET /hooks/<source id>/receipts/<receipt>` requires the same allowed agent's
+bearer token. Another agent's or source's receipt is indistinguishable from an
+unknown or expired receipt (`404 not_found`). Authentication and the source's
+agent permission precede both request bodies and receipt lookup.
+
+| Receipt status | Code | Meaning |
+|---|---|---|
+| `pending` | absent | durable acceptance awaiting replay |
+| `retryable` | `replay_failed` | unresolved ingestion failure; the barrier stays closed |
+| `committed` | `stored` | message or revision committed; `event_id` names it |
+| `committed` | `unchanged` | current revision already says this; `event_id` names it |
+| `terminal` | `deleted` | permanently closed message; no revision written |
+
+Lookup returns `200` with `receipt`, `status`, optional `code` and optional
+`event_id`; it performs no Postgres operation and includes no accepted text.
+Pending and retryable receipts never expire; resolved receipts follow the
+configured outcome retention. An expired receipt is not evidence of success.
 
 The owner's words and the answer of one exchange:
 
@@ -2092,8 +2197,9 @@ An interrupted exchange, the owner's words alone:
  "time": "2026-11-02T09:05:00Z", "text": "And for the retry policy, I think we should"}
 ```
 
-The first is answered `202 {"event_id": "evt:kern:c-1/x-1:owner@3f1c0a9d52b7e418", "status": "stored"}`
-and stored as:
+The first is answered `202 {"status":"queued","receipt":{"id":"<receipt>","sequence":1}}`.
+After its ingestion window, receipt lookup reports `committed`, code `stored`,
+and event id `evt:kern:c-1/x-1:owner@3f1c0a9d52b7e418`. The stored event is:
 
 ```json
 {

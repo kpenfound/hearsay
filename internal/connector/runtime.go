@@ -60,6 +60,8 @@ type RuntimeOptions struct {
 	// Sink is where events land, once the gate has passed them. It is the L0
 	// store in a process and a [Recorder] in a test. It is required.
 	Sink Sink
+	// Acceptance supplies durable queues for asynchronous push sources.
+	Acceptance AcceptanceFactory
 	// Cursors is where backfill positions are kept. A nil store drives no
 	// backfill at all: rather than walk a source's history from the beginning
 	// on every restart, the runtime says so and polls only.
@@ -270,7 +272,11 @@ func NewRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 			h.gate.wake = make(chan struct{}, 1)
 		}
 		r.conns = append(r.conns, h)
-		if pusher, ok := conn.(Pusher); ok {
+		if queued, ok := conn.(QueuedPusher); ok && opts.Acceptance != nil {
+			handler := queued.HandlerQueued(opts.Acceptance)
+			r.mux.Handle(HookPath(src.ID), handler)
+			r.mux.Handle(HookPath(src.ID)+"/", handler)
+		} else if pusher, ok := conn.(Pusher); ok {
 			r.mux.Handle(HookPath(src.ID), pusher.Handler(h.gate))
 		}
 	}

@@ -65,3 +65,16 @@ before releasing storage. Other service dependency structs carry the same
 four. Direct callers injecting their dependencies may leave control mode empty;
 the CLI always selects an owner or client role. The private boundary and retained
 storage requirements are in [the control package](../control/README.md).
+
+Conversation HTTP ingestion uses the shared `connector.Acceptance` contract over
+that backend. A valid request returns a queued receipt only after the local
+commit; authenticated receipt lookup uses the same local boundary. Source
+validation runs before acceptance. Missing or failed durable storage refuses a
+valid post rather than writing directly to Postgres.
+
+The connectors `RunIngestion` dependency lets the coordinator admit a bounded
+`ingress.Drainer` over the hosted source replay handlers and Postgres writer.
+With no participant supplied, the service admits no replay itself. Admission and
+replay guard dependencies fence security-sensitive changes through local commit
+and replay completion. Scheduling, source checkpoints and other service stages
+have their own owners.

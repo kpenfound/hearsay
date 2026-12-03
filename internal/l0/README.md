@@ -4,7 +4,12 @@ The event layer: what happened, as the source reported it.
 
 **Belongs here:** the append-only store, ingest (idempotent on the event id,
 which is derived from `source` + `native_id`), tombstones, the change feed, and
-reading an event back by id for a provenance walk.
+reading an event back by id for a provenance walk. `Replay` holds a
+receipt ledger in the same Postgres transaction as an accepted mutation and its
+job effects. Recovery returns that original safe outcome without reapplying a
+committed mutation; local receipt completion happens only after commit. The
+ledger stores receipt identity, an acceptance hash and the safe outcome, never
+the accepted source text.
 
 `Store` implements `connector.Sink`, so a connector's `Emit` writes here. Three
 things about it are worth knowing before you use it:

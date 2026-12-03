@@ -15,7 +15,12 @@ runtime that starts, supervises and shuts connectors down, and a fake connector
 for tests. Individual connectors live in subpackages
 (`internal/connector/github`, and so on). The `push` subpackage holds their
 shared bearer authentication, JSON request handling, revision tokens and
-retractions; source-specific validation and authorization stay in each connector.
+retractions; source-specific validation and authorization stay in each connector. The
+`ingress` subpackage binds these validators to the durable inbox, isolates
+receipts by source and caller, and drains a captured ingestion cutoff through
+transactional L0 replay. Conversation uses its queued HTTP handler in the service;
+`Sink` remains the transaction-bound write interface during replay and explicit
+synchronous operations.
 
 **Does not belong here:** anything above L0. A connector emits events; it does
 not distill, and it does not decide what an event means. Storing an event is

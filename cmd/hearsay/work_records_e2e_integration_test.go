@@ -103,12 +103,13 @@ func freeAddr(t *testing.T) string {
 }
 
 type e2eRun struct {
-	t        *testing.T
-	hooks    string
-	apiAddr  string
-	tokens   map[string]string
-	stderr   *logtest.Buffer
-	evidence string
+	t           *testing.T
+	hooks       string
+	controlAddr string
+	apiAddr     string
+	tokens      map[string]string
+	stderr      *logtest.Buffer
+	evidence    string
 }
 
 func (r *e2eRun) post(source string, fields map[string]any) (int, string) {

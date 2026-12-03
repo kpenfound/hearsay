@@ -631,6 +631,10 @@ owner's words and the agent's answer of an exchange are two requests.
 [The connector contract](connector-contract.md#conversation-kern) has the
 request, its responses and the stored event.
 
+Valid posts return `202` with a durable queued receipt. Acceptance and
+authenticated receipt lookup use local storage without accessing Postgres;
+ingestion replay determines the eventual stored, unchanged or deleted outcome.
+
 <!-- example: conversation/hearsay.yaml -->
 ```yaml
 sources:

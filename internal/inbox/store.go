@@ -490,7 +490,14 @@ func (s *Store) LookupReceipt(ctx context.Context, owner, receipt string) (Recor
 // RecordOutcome retains failures for replay and makes resolved outcomes immutable.
 func (s *Store) RecordOutcome(ctx context.Context, req OutcomeRequest) error {
 	o := req.Outcome
-	if (o.Status != Retryable && o.Status != Committed && o.Status != Terminal) || len(o.Code) > 128 || len(o.Reference) > 512 {
+	if (o.Status != Retryable && o.Status != Committed && o.Status != Terminal) || len(o.Code) > 128 || len(o.Reference) > 2048 {
+		return ErrInvalid
+	}
+	encoded, err := json.Marshal(o)
+	if err != nil {
+		return fmt.Errorf("encoding replay outcome: %w", err)
+	}
+	if len(encoded) > recordReserve {
 		return ErrInvalid
 	}
 	return s.write(ctx, req.Fence, func(tx *bolt.Tx) error {

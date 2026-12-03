@@ -18,6 +18,7 @@ import (
 
 	"github.com/kpenfound/hearsay/internal/config"
 	"github.com/kpenfound/hearsay/internal/connector"
+	"github.com/kpenfound/hearsay/internal/inbox"
 	"github.com/kpenfound/hearsay/internal/service/connectors"
 )
 
@@ -81,6 +82,15 @@ func Lookup(env map[string]string) func(string) (string, bool) {
 // reports the source ready with an event taken.
 func HostedSource(t testing.TB, src connector.SourceConfig, typ string, factory connector.Factory, token, body string) {
 	t.Helper()
+	store, err := inbox.Open(t.Context(), inbox.Options{Directory: t.TempDir(), Deployment: "test", ConfigDigest: "digest", MaxBytes: 1 << 20, MaxPending: 10, MaxPayload: 1 << 16, OutcomeRetention: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("closing durable inbox: %v", err)
+		}
+	}()
 	registry := connector.NewRegistry()
 	if err := registry.Register(typ, factory); err != nil {
 		t.Fatal(err)
@@ -95,6 +105,7 @@ func HostedSource(t testing.TB, src connector.SourceConfig, typ string, factory 
 	done := make(chan error, 1)
 	go func() {
 		done <- connectors.Run(ctx, &config.Config{Repo: config.Repo{Sources: []connector.SourceConfig{src}}}, connectors.Deps{
+			Control:  store,
 			Registry: registry,
 			Sink:     &connector.Recorder{},
 			Cursors:  connector.NewMemoryCursors(),

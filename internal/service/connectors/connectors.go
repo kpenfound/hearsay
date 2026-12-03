@@ -26,10 +26,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/kpenfound/hearsay/internal/config"
 	"github.com/kpenfound/hearsay/internal/connector"
+	"github.com/kpenfound/hearsay/internal/connector/ingress"
 	"github.com/kpenfound/hearsay/internal/control"
 	"github.com/kpenfound/hearsay/internal/db"
 	"github.com/kpenfound/hearsay/internal/inbox"
@@ -52,6 +54,12 @@ const shutdownGrace = 5 * time.Second
 type Deps struct {
 	// Control is the durable owner or a private client for source-sharded processes.
 	Control inbox.Backend
+	// RunIngestion drives explicitly admitted cutoff replay; nil admits no replay.
+	RunIngestion func(context.Context, *ingress.Drainer) error
+	// AdmissionGuard fences security-sensitive local acceptance.
+	AdmissionGuard ingress.AdmissionGuard
+	// ReplayGuard fences replay against security mutations through completion.
+	ReplayGuard ingress.ReplayGuard
 	// ControlHost supplies an owner already opened by development all-mode.
 	ControlHost *control.Host
 	// Sources selects which configured connectors to host. Empty means all of
@@ -116,6 +124,9 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 		}
 	}
 
+	if deps.RunIngestion != nil && (deps.Control == nil || deps.Pool == nil) {
+		return errors.New("admitted ingestion requires durable control and a Postgres pool")
+	}
 	sink, cursors, err := stores(deps)
 	if err != nil {
 		return err
@@ -138,15 +149,17 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 		}
 		commands = c
 	}
+	acceptance := ingress.Factory(deps.Control, deps.AdmissionGuard)
 	runtime, err := connector.NewRuntime(ctx, connector.RuntimeOptions{
-		Sources:  sources,
-		Registry: registry,
-		Sink:     sink,
-		Cursors:  cursors,
-		Resyncs:  resyncs,
-		Exposure: exposure,
-		Commands: commands,
-		Cadence:  deps.Cadence,
+		Sources:    sources,
+		Registry:   registry,
+		Sink:       sink,
+		Acceptance: acceptance,
+		Cursors:    cursors,
+		Resyncs:    resyncs,
+		Exposure:   exposure,
+		Commands:   commands,
+		Cadence:    deps.Cadence,
 	})
 	if err != nil {
 		return errors.Join(err, listener.Close())
@@ -179,6 +192,20 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps) error {
 
 	var wg sync.WaitGroup
 	wg.Add(2)
+	if deps.RunIngestion != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer stop()
+			writer := &ingress.PostgresWriter{Pool: deps.Pool, Replay: func(ctx context.Context, tx pgx.Tx, kind string, env ingress.Envelope) (inbox.Outcome, error) {
+				if kind != "ingest.conversation" {
+					return inbox.Outcome{}, errors.New("unsupported accepted source payload")
+				}
+				return runtime.ReplayAccepted(ctx, l0.New(tx), env.Source, env.Caller, env.Payload)
+			}}
+			fail("ingestion", deps.RunIngestion(ctx, &ingress.Drainer{Backend: deps.Control, Writer: writer, Guard: deps.ReplayGuard}))
+		}()
+	}
 	if hostRun != nil {
 		wg.Add(1)
 		go func() {
