@@ -1,0 +1,25 @@
+l1:work-00000000:delivery#queue:update:cutover
+
+Kind:       update
+Entity:     work:work-00000000:delivery#queue
+Title:      Cut over at noon.
+Created:    2026-03-03 12:00Z
+Updated:    2026-03-03 12:00Z
+Record:     l0:N
+Author:     osmia-builder
+Distilled:  <----- now -----> by stand-in-model at 127.0.0.1:PORT, prompt PROMPT
+            attempt 1, N ms, 19 prompt and 43 completion tokens of 8192 context
+            39 characters of input, 0 left out
+
+Summary
+  The team moved webhook delivery onto the new queue and measured it.
+
+Outcome
+  Delivery runs on the new queue.
+
+Open questions
+  - Who retires the old workers?
+
+Text
+  Cut over at noon.
+  Latency fell by half.

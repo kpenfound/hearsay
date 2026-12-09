@@ -1,0 +1,17 @@
+Bundle for work:work-00000000:delivery
+
+Entities
+  work:work-00000000:delivery  started  Webhook delivery
+  work:work-00000000:delivery#queue  completed  Move to the new queue
+
+Decisions
+  l1:work-00000000:delivery:decision:at-least-once  2026-03-04 09:00Z, decided by owner
+    Deliveries are at-least-once.
+
+Recent
+  l1:work-00000000:delivery#queue:update:cutover  update  2026-03-03 12:00Z
+    The team moved webhook delivery onto the new queue and measured it.
+
+Open questions
+  Who retires the old workers?
+    l1:work-00000000:delivery#queue:update:cutover

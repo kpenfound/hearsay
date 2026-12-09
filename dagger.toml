@@ -2,9 +2,9 @@
 source = "github.com/dagger/go"
 
 [modules.go.settings]
-includeExtraFiles = ["docs/config.md", "docs/connector-contract.md", "cmd/hearsay/README.md"]
+includeExtraFiles = ["docs/config.md"]
 base = "dag://hearsay/go-test-base"
-goflags = "-tags=integration -race"
+goflags = "-race"
 
 [modules.dagger-dang-sdk]
 source = ".dagger/vendor/dang-sdk"

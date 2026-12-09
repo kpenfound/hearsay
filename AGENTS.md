@@ -1,41 +1,72 @@
 # Working on Hearsay
 
-## Scope
+Hearsay is a memory service for one owner's agents: agents post records, a
+distiller summarises them, and agents and the owner read them back.
+[docs/design.md](docs/design.md) says what it is for and what it leaves out.
+Read it before changing behaviour, and when a change would widen that scope,
+raise it instead of building it.
 
-Hearsay ingests team communication, distills it into four layers that keep their provenance, and serves scoped, permission-filtered context bundles to coding agents. One binary runs four services: connectors, distiller, assertion worker and API.
+## What to protect
 
-Packages under `cmd` and `internal` say what belongs in them in a README or a package comment. Read it for the package you are about to touch. [CONTRIBUTING.md](CONTRIBUTING.md) has the commands, the Dagger checks and how to try a change; [docs/config.md](docs/config.md) is the configuration schema and [docs/deploy.md](docs/deploy.md) the deployment guide.
+- **The contract other programs build on.** Kern and Osmia post and read
+  through [`client`](client) and test against
+  [`client/hearsaytest`](client/hearsaytest). A change to a record's rules, a
+  call's arguments or answer, a status or a code changes all three together,
+  and is worth calling out in the pull request.
+- **The stand-in agrees with the service.** A journey posts the same records
+  to both and compares the answers. Extend it when the rules for accepting a
+  record change.
+- **Telemetry and logs carry no content.** Spans and log lines name ids,
+  counts and outcomes. Record text, summaries, search queries, prompts,
+  answers and tokens stay out of both.
+- **The source boundary.** An agent reads only the sources it is given, and a
+  read outside them looks like a read of nothing.
 
-## Design
+## How the code is shaped
 
-[docs/design.md](docs/design.md) is the source of truth. When a change conflicts with it, raise the conflict instead of silently changing product scope.
+Prefer the smaller design. This codebase was cut down from a much larger one,
+and most of what was removed was machinery for cases that never arrived. Add
+a layer, an option or a guard when the problem in front of you needs it.
 
-[docs/connector-contract.md](docs/connector-contract.md) and `internal/connector` change together or not at all.
+Validation belongs at the edge: a posted record and a call's arguments are
+parsed once into typed values, and the code behind trusts them. Errors are
+returned and wrapped with what failed.
 
-## Binding rules
+Keep documentation about what is true now. Doc comments on exported names and
+packages are welcome; other comments usually mean the code wants reshaping.
 
-- Errors are returned and wrapped with `fmt.Errorf("...: %w", err)`, and the message says what failed. Compare with `errors.Is` and `errors.As`. Nothing panics outside `main`.
-- Context is the first parameter of anything that does IO, is threaded through, and is never stored in a struct. Every goroutine has an owner that can cancel it and wait for it.
-- Logging is `log/slog` taken from the context, never a package-level `slog.Info`. Never log L0 payloads, L1 `text` or `raw_text`, prompts or completions at `info` or above: log ids. Never log credentials, tokens or webhook signatures at any level. A package whose own rule is stricter keeps it. This is access control, not style; [internal/telemetry](internal/telemetry/README.md) has the field names.
-- No test calls a model provider or a live source. Model calls in tests go through the fake in `internal/llm` with a recorded fixture.
-- Migrations are plain SQL in `internal/db/migrations/`. A merged migration is never edited. They are applied by `hearsay migrate` as a deploy job and never at service startup; `hearsay all` is the development exception.
-- The subcommand names, the model tier names (`distill`, `assert`, `embed`) and the `Run(ctx, cfg, deps) error` signature are contracts. Changing one is a breaking change to call out in the pull request description.
-- Tests are table-driven with named cases and use the package's exported surface. Every bug fix arrives with the test that fails without it.
+## Tests
+
+Test behaviour through the running service, as a journey in
+[internal/journey](internal/journey): start the API and the distiller against
+Postgres, drive them through the hooks, the API and the command line, and
+assert on what an agent or the owner would observe. A journey protects one
+contract and is named for it. It keeps passing when the code behind the API
+is rewritten, which is the point.
+
+Write a focused test only for logic with many cases a journey cannot reach
+economically, such as record validation or bundle trimming.
+
+The model and the collector are stand-ins in tests. No test calls a real
+model. Nothing waits on a production default: journeys set the distiller's
+pacing to milliseconds.
+
+Command-line tables are compared with reviewed files in
+`internal/journey/testdata`. `HEARSAY_UPDATE_GOLDEN=1` rewrites them; read the
+diff before accepting it.
 
 ## Checks
 
-- Run focused checks for what you changed, for example `dagger check --go --test --go-package=internal/config`. `dagger check -l` lists them. The check service runs the full suite.
-- Never run `go test` on the host. Tests run only inside Dagger. `gofmt`, `go build` and `go vet` are fine on the host.
-- Tests read `docs/config.md`, `docs/connector-contract.md` and `cmd/hearsay/README.md` through `includeExtraFiles` in `dagger.toml`. A test that opens another file outside `testdata/` adds it there.
-- To try a change end to end, use `dagger api call hearsay qa --script '...'`. It runs the shipped image built from the working tree with Postgres beside it.
-- Report the checks you ran and their results. If validation is blocked, state the exact blocker.
+`dagger check` is the gate, and `dagger check -l` lists what it runs. Tests
+run only inside Dagger, because they need its Postgres; `gofmt`, `go build`
+and `go vet` are fine on the host. Run the checks for what you changed and
+say which you ran.
 
-## Comments
+A finding from lint or a failing check is something to fix at its cause, not
+to silence.
 
-Follow the no-comments and no-deltas skills. The one exception: accurate doc comments on exported identifiers and packages, including under `internal/`. Directives such as `//go:build`, `//go:embed` and `//nolint` are not comments.
+## Schema
 
-YAML, TOML, Dang and shell files carry no comments either. The exceptions are the comments that document a setting in `deploy/compose/env.example` and the Helm chart's `values.yaml`. Docs and READMEs describe current behaviour only.
-
-## Repo-specific skills
-
-- [.claude/skills/dagger](.claude/skills/dagger/SKILL.md) is vendored. Load it for Dagger workspace, module and check work. Do not edit it. Where it allows a native `go test`, the rule above wins.
+Migrations are plain SQL in `internal/db/migrations`, applied by
+`hearsay migrate up` as a deploy step and never at service startup. Once a
+migration has shipped, change the schema with a new one.
