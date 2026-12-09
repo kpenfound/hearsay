@@ -1,9 +1,0 @@
-{
-  "model_version": "recorded-v1",
-  "usage": {"input_tokens": 15, "output_tokens": 2, "cost_usd": 0},
-  "answers": {
-    "yes":       {"Probabilities": {"yes": 0.96, "no": 0.04}, "Confidence": 0.96, "Yes": true},
-    "no":        {"Probabilities": {"yes": 0.04, "no": 0.96}, "Confidence": 0.96, "Yes": false},
-    "uncertain": {"Probabilities": {"yes": 0.55, "no": 0.45}, "Confidence": 0.55, "Yes": true}
-  }
-}

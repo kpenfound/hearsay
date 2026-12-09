@@ -1,5 +1,5 @@
-// Command hearsay is the single binary Hearsay ships. Each of the four
-// services is a subcommand of it; `hearsay help` lists them.
+// Command hearsay runs Hearsay's services and is the owner's command line
+// for exploring what it holds.
 package main
 
 import (
@@ -8,14 +8,16 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+
+	"github.com/kpenfound/hearsay/internal/cli"
 )
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	if err := run(ctx, os.Args[1:], os.Stdout, os.Stderr); err != nil {
-		fmt.Fprintf(os.Stderr, "hearsay: %v\n", err)
+	err := cli.Run(ctx, cli.Invocation{Args: os.Args[1:], Stdout: os.Stdout, Stderr: os.Stderr, Getenv: os.LookupEnv})
+	stop()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "hearsay: "+err.Error())
 		os.Exit(1)
 	}
 }

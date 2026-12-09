@@ -1,0 +1,2 @@
+DOCUMENT                                          KIND      UPDATED            MODEL  LINE
+l1:work-00000000:delivery:decision:at-least-once  decision  2026-03-04 09:00Z  -      Deliveries are at-least-once.

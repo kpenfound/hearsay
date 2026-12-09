@@ -1,185 +1,176 @@
+// Package llm calls an OpenAI-compatible chat completions endpoint, such as
+// Ollama's /v1 or OpenRouter, for one structured answer.
 package llm
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/url"
 	"strings"
 )
 
-// Registry resolves a tier to a client, per configuration. Callers see tiers,
-// not providers: which provider and which model answers a tier is [Config].
-//
-// The registry applies retries with backoff, rate-limit handling, timeouts and
-// token accounting around the provider's own client.
-type Registry interface {
-	// Completer returns the client for a completion tier. It is an error to
-	// ask for [TierEmbed], which no completer serves, and an error to ask for
-	// a tier the configuration does not name.
-	Completer(Tier) (Completer, error)
-	// Embedder returns the client for [TierEmbed].
-	Embedder() (Embedder, error)
-	// Usage is what has been spent through this registry since it was built,
-	// one row per tier, provider and model.
-	Usage() []Usage
-	// Close releases what the tiers' providers hold between calls, such as the
-	// sandboxes claude-sbx keeps warm, and must be called when the process is
-	// done with the registry. A completer called after Close fails.
-	Close(ctx context.Context) error
-}
-
-// Closer is a provider's client that holds something between calls. The
-// registry closes every client that is one in [Registry.Close].
-type Closer interface {
-	Close(ctx context.Context) error
-}
-
-// Completer turns a prompt into text, or into JSON satisfying a schema.
-type Completer interface {
-	Complete(ctx context.Context, req Request) (Response, error)
-}
-
-// Embedder turns text into vectors.
-type Embedder interface {
-	// Embed returns one vector per input, in order, each of [Embedder.Dimensions]
-	// values.
-	Embed(ctx context.Context, texts []string) ([][]float32, error)
-	// Dimensions is the width of the vectors this tier produces. It has to
-	// match the vector(N) column L1 stores them in ([CheckDimensions]). What
-	// comes back from [Embed] is held to it.
-	Dimensions() int
-}
-
-// UsageEmbedder is an [Embedder] whose provider says what a call cost. The
-// registry accounts for embedding tokens through it; an adapter whose provider
-// reports nothing implements plain [Embedder], and its calls are counted with no
-// tokens against them.
-type UsageEmbedder interface {
-	Embedder
-	EmbedTokens(ctx context.Context, texts []string) ([][]float32, Tokens, error)
-}
-
-// Role is who a message is from. The system prompt is carried separately, in
-// [Request.System].
-type Role string
-
-const (
-	// RoleUser is the caller.
-	RoleUser Role = "user"
-	// RoleAssistant is the model, in a conversation being continued.
-	RoleAssistant Role = "assistant"
-)
-
-// Message is one turn of a conversation.
-type Message struct {
-	Role Role   `json:"role"`
-	Text string `json:"text"`
-}
-
-// Request is one completion, in terms no provider owns: a system prompt, an
-// ordered list of messages, a token budget, and optionally a schema the answer
-// has to satisfy. Nothing provider-shaped belongs in it.
+// Request is one question: a system prompt, the user's text, and the JSON
+// Schema the answer must match.
 type Request struct {
-	// System is the system prompt. It may be empty.
-	System string `json:"system,omitempty"`
-	// Messages is the conversation, oldest first. It starts with a
-	// [RoleUser] message and alternates.
-	Messages []Message `json:"messages"`
-	// MaxTokens is the budget for the answer. Zero takes the tier's configured
-	// budget.
-	MaxTokens int `json:"max_tokens,omitempty"`
-	// Schema, when set, asks for JSON satisfying it rather than text. The
-	// answer is validated against the schema before it is returned.
-	Schema *Schema `json:"schema,omitempty"`
+	System     string
+	User       string
+	SchemaName string
+	Schema     json.RawMessage
+	MaxTokens  int
 }
 
-// Response is one answer.
+// Response is the model's answer and what the endpoint reported about it.
 type Response struct {
-	// ReportedUsage preserves presence, including a reported zero, per
-	// attempt. Nil means the provider reports no presence: positive Tokens
-	// counts are used and zero is unknown.
-	ReportedUsage *JudgmentUsage `json:"reported_usage,omitempty"`
-	// Text is the answer, empty on a request that carried a schema.
-	Text string `json:"text,omitempty"`
-	// JSON is the answer to a request that carried a schema, validated against
-	// it. It is nil on a request that did not.
-	JSON json.RawMessage `json:"json,omitempty"`
-	// StopReason is why the model stopped.
-	StopReason StopReason `json:"stop_reason,omitempty"`
-	// Model is the model that answered, as the provider reported it. It is not
-	// always the model that was asked for: a provider may resolve an alias.
-	Model string `json:"model,omitempty"`
-	// Tokens is what the call cost.
-	Tokens Tokens `json:"tokens,omitzero"`
+	// Content is the answer as the model wrote it.
+	Content string
+	// Model is the model the endpoint says answered.
+	Model string
+	// FinishReason is "stop" for a complete answer and "length" for one cut
+	// off at MaxTokens.
+	FinishReason     string
+	PromptTokens     int
+	CompletionTokens int
 }
 
-// StopReason is why a model stopped generating, in provider-neutral terms.
-type StopReason string
-
+// The reasons a call fails.
 const (
-	// StopEnd is a complete answer.
-	StopEnd StopReason = "end"
-	// StopMaxTokens is an answer cut off at the token budget. A structured
-	// answer cut off is [ErrTruncated].
-	StopMaxTokens StopReason = "max_tokens"
-	// StopRefusal is a model declining to answer.
-	StopRefusal StopReason = "refusal"
-	// StopOther is a reason this abstraction does not model. It is not an
-	// error.
-	StopOther StopReason = "other"
+	ReasonUnreachable = "unreachable"
+	ReasonTimeout     = "timeout"
+	ReasonHTTP        = "http_error"
+	ReasonUnparseable = "unparseable_response"
 )
 
-// Tokens is what one call cost. Embedding calls report input tokens only.
-type Tokens struct {
-	Input  int `json:"input,omitempty"`
-	Output int `json:"output,omitempty"`
+// Error is a call that produced no answer. Reason is one of the Reason
+// constants and Status the HTTP status, when there was one. It carries no
+// prompt and no answer.
+type Error struct {
+	Reason string
+	Status int
+	err    error
 }
 
-// Validate reports what is wrong with a request, before a provider is asked.
-//
-// A conversation starts with the caller and alternates.
-func (r Request) Validate() error {
-	if r.MaxTokens < 0 {
-		return fmt.Errorf("max tokens is %d: it cannot be negative", r.MaxTokens)
+func (e *Error) Error() string {
+	if e.Status != 0 {
+		return fmt.Sprintf("completions endpoint: %s (HTTP %d)", e.Reason, e.Status)
 	}
-	if len(r.Messages) == 0 {
-		return fmt.Errorf("a request needs at least one message")
-	}
-	for i, m := range r.Messages {
-		switch m.Role {
-		case RoleUser, RoleAssistant:
-		default:
-			return fmt.Errorf("messages[%d]: no such role %q: want %s or %s", i, m.Role, RoleUser, RoleAssistant)
-		}
-		if strings.TrimSpace(m.Text) == "" {
-			return fmt.Errorf("messages[%d]: the message is empty", i)
-		}
-		want := RoleUser
-		if i%2 == 1 {
-			want = RoleAssistant
-		}
-		if m.Role != want {
-			return fmt.Errorf("messages[%d] is from %s: messages start with %s and alternate", i, m.Role, RoleUser)
-		}
-	}
-	if r.Messages[len(r.Messages)-1].Role != RoleUser {
-		return fmt.Errorf("the last message is from %s: a request ends with the %s message being answered", RoleAssistant, RoleUser)
-	}
-	if r.Schema != nil {
-		if err := r.Schema.Validate(); err != nil {
-			return fmt.Errorf("schema: %w", err)
-		}
-	}
-	return nil
+	return "completions endpoint: " + e.Reason
 }
 
-// CheckDimensions reports whether an embed tier fits the column its vectors are
-// written to: the vector(N) on L1, whose N is fixed by a migration. The
-// distiller calls this at startup against l1.EmbeddingDimensions and refuses to
-// run on a mismatch.
-func CheckDimensions(e Embedder, column int) error {
-	if got := e.Dimensions(); got != column {
-		return fmt.Errorf("%w: the embed tier produces %d values and the column holds %d", ErrDimensions, got, column)
+func (e *Error) Unwrap() error { return e.err }
+
+// Client calls one endpoint with one model.
+type Client struct {
+	// URL is the API's base, such as http://host:11434/v1.
+	URL    string
+	Model  string
+	APIKey string
+	// Reasoning is sent as reasoning_effort when set.
+	Reasoning string
+	HTTP      *http.Client
+}
+
+// Host is the endpoint's host, for provenance and telemetry.
+func (c *Client) Host() string {
+	u, err := url.Parse(c.URL)
+	if err != nil {
+		return ""
 	}
-	return nil
+	return u.Host
+}
+
+type chatMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+type jsonSchema struct {
+	Name   string          `json:"name"`
+	Strict bool            `json:"strict"`
+	Schema json.RawMessage `json:"schema"`
+}
+
+type responseFormat struct {
+	Type       string     `json:"type"`
+	JSONSchema jsonSchema `json:"json_schema"`
+}
+
+type chatRequest struct {
+	Model           string         `json:"model"`
+	Messages        []chatMessage  `json:"messages"`
+	ResponseFormat  responseFormat `json:"response_format"`
+	MaxTokens       int            `json:"max_tokens"`
+	Temperature     float64        `json:"temperature"`
+	Stream          bool           `json:"stream"`
+	ReasoningEffort string         `json:"reasoning_effort,omitempty"`
+}
+
+type chatResponse struct {
+	Model   string `json:"model"`
+	Choices []struct {
+		FinishReason string      `json:"finish_reason"`
+		Message      chatMessage `json:"message"`
+	} `json:"choices"`
+	Usage struct {
+		PromptTokens     int `json:"prompt_tokens"`
+		CompletionTokens int `json:"completion_tokens"`
+	} `json:"usage"`
+}
+
+const maxResponseBytes = 4 << 20
+
+// Complete asks the model once. The schema is sent where the endpoint
+// enforces it, at response_format.json_schema.schema.
+func (c *Client) Complete(ctx context.Context, req Request) (Response, error) {
+	body, err := json.Marshal(chatRequest{
+		Model:           c.Model,
+		Messages:        []chatMessage{{Role: "system", Content: req.System}, {Role: "user", Content: req.User}},
+		ResponseFormat:  responseFormat{Type: "json_schema", JSONSchema: jsonSchema{Name: req.SchemaName, Strict: true, Schema: req.Schema}},
+		MaxTokens:       req.MaxTokens,
+		ReasoningEffort: c.Reasoning,
+	})
+	if err != nil {
+		return Response{}, fmt.Errorf("encoding the completion request: %w", err)
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(c.URL, "/")+"/chat/completions", bytes.NewReader(body))
+	if err != nil {
+		return Response{}, fmt.Errorf("building the completion request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	if c.APIKey != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+c.APIKey)
+	}
+	resp, err := c.HTTP.Do(httpReq)
+	if err != nil {
+		reason := ReasonUnreachable
+		if errors.Is(err, context.DeadlineExceeded) {
+			reason = ReasonTimeout
+		}
+		return Response{}, &Error{Reason: reason, err: ctx.Err()}
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	if err != nil {
+		reason := ReasonUnreachable
+		if errors.Is(err, context.DeadlineExceeded) {
+			reason = ReasonTimeout
+		}
+		return Response{}, &Error{Reason: reason, err: ctx.Err()}
+	}
+	if resp.StatusCode != http.StatusOK {
+		return Response{}, &Error{Reason: ReasonHTTP, Status: resp.StatusCode}
+	}
+	var parsed chatResponse
+	if err := json.Unmarshal(raw, &parsed); err != nil || len(parsed.Choices) == 0 {
+		return Response{}, &Error{Reason: ReasonUnparseable, Status: resp.StatusCode}
+	}
+	choice := parsed.Choices[0]
+	return Response{
+		Content: choice.Message.Content, Model: parsed.Model, FinishReason: choice.FinishReason,
+		PromptTokens: parsed.Usage.PromptTokens, CompletionTokens: parsed.Usage.CompletionTokens,
+	}, nil
 }
