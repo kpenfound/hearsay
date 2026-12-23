@@ -3,7 +3,7 @@ source = "github.com/dagger/go"
 
 [modules.go.settings]
 includeExtraFiles = ["docs/config.md"]
-base = "dag://hearsay/go-test-base"
+base = "dag://#Hearsay.goTestBase"
 goflags = "-race"
 
 [modules.dagger-dang-sdk]
@@ -25,4 +25,4 @@ source = "dagger.io/skill"
 source = "dagger.io/go/golangci-lint"
 
 [modules.golangci-lint.settings]
-base = "dag://hearsay/lint-base"
+base = "dag://#Hearsay.lintBase"

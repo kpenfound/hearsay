@@ -50,6 +50,8 @@ hearsay delete l1:osmia-work:p1:update:u7 --yes
 
 ## Develop
 
-`dagger check` is the gate: tests against a migrated Postgres with the race
-detector, lint, formatting and `go mod tidy`. Tests run only inside Dagger.
+Use the Dagger v1.0.0 CLI and engine. `dagger check` runs tests against a
+migrated Postgres with the race detector, plus lint, formatting, `go mod tidy`
+and generated-file checks. Tests run only inside Dagger. `dagger check -l`
+lists the checks.
 [AGENTS.md](AGENTS.md) has the guidelines for changing the code.
