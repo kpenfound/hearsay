@@ -33,13 +33,13 @@ arm's result and error handling.
 To update the bundle, fetch each module at an explicit commit and compare
 its runtime files with these copies. Preserve applicable licenses and source
 attribution, record the selected commits here, and review every local delta.
-Keep the helper dependency local while this bundle is installed. Validate
-with the workspace's configured CLI and engine:
+Keep the helper dependency local while this bundle is installed. Validate it
+with the Dagger v1.0.0 CLI and engine.
 
 ```sh
-dagger generate --no-apply 'dag://?generator=dagger-dang-sdk/generate' --progress=report
-dagger generate -y 'dag://?generator=dagger-dang-sdk/generate' --progress=report
-dagger check 'dag://?check=dagger-dang-sdk/generate/stale' --progress=report
+dagger generate --no-apply 'dag://#WorkspaceSDK.generate' --progress=report
+dagger generate -y 'dag://#WorkspaceSDK.generate' --progress=report
+dagger check 'dag://#WorkspaceSDK.generate.stale' --progress=report
 ```
 
 Inspect the proposed changes before applying regeneration. Generated output
